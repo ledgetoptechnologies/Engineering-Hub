@@ -22,7 +22,11 @@ from .infrastructure_prometheus import PrometheusOrigin, TARGET_PATH, _need, _un
 from .infrastructure_service import InfrastructureService
 
 
-ALL_QUERIES = QUERIES + NETWORK_QUERIES
+# Node upkeep alerts that processing hosts write as node_exporter textfile
+# gauges (LedgeTop-Processing ops/upkeep_alert.py): 1 while a person is needed.
+UPKEEP_CHECKS = ('engine_update', 'gpu', 'os_reboot')
+UPKEEP_QUERIES = (('node', 'upkeep', 'max by (job,instance,check) (ledgetop_upkeep_alert)'),)
+ALL_QUERIES = QUERIES + NETWORK_QUERIES + UPKEEP_QUERIES
 
 
 def _discovery_targets(raw):
@@ -49,7 +53,7 @@ class _Identity:
 
 
 class DiscoveryMetricsReader(MetricsReader):
-    """Schema 3 read-only discovery: the fixed legacy queries plus network rates."""
+    """Schema 4 read-only discovery: the fixed legacy queries, network rates and upkeep alerts."""
 
     def __init__(self, service, origin, *, authorize, inventory, test_transport=None, clock=None):
         _need(type(service) is InfrastructureService)
@@ -136,6 +140,7 @@ class DiscoveryMetricsReader(MetricsReader):
             device['exporter'] = exporter
             device['net_rx_bytes_per_second'] = self._rate(results, identity, 'net_rx')
             device['net_tx_bytes_per_second'] = self._rate(results, identity, 'net_tx')
+            device['upkeep_alerts'] = self._upkeep(results, identity)
             devices.append(device)
         self._admit(actor)
         return self._envelope('partial' if failed else 'ok', devices, warnings,
@@ -145,11 +150,18 @@ class DiscoveryMetricsReader(MetricsReader):
         value = self._single(results, identity, key) if identity.exporter in ('node', 'windows') else None
         return value if value is None or value < 2 ** 53 else None
 
+    def _upkeep(self, results, identity):
+        if identity.exporter != 'node':
+            return []
+        failing = {labels.get('check') for labels, value in self._samples(results, identity, 'upkeep') or ()
+                   if value == 1}
+        return [check for check in UPKEEP_CHECKS if check in failing]
+
     async def history(self, actor, host_key, span):
         return await read_history(self, actor, host_key, span, _discovery_targets)
 
     def _envelope(self, status, devices, warnings, omitted):
-        return {'schema_version': 3, 'generated_at': _iso(self._clock()),
+        return {'schema_version': 4, 'generated_at': _iso(self._clock()),
                 'source': {'status': status, 'truncated': omitted > 0,
                            'omitted_count': omitted, 'warnings': sorted(warnings)},
                 'devices': devices}

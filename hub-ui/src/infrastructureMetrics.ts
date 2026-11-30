@@ -2,8 +2,8 @@
  * Machine health read from the Hub's Prometheus: every active target it discovers, grouped by
  * the operator's host label and matched to a recorded device where exactly one fits. The parser
  * is exact-key and bounded like the rest of Infrastructure, and pinned to the contract fixture
- * (fixtures/infrastructure-metrics-v2.json). Schema 3 adds network rates; schemas 1 and 2 are still
- * read during rollout. A missing value stays null and is shown as "not reported", never as zero; an
+ * (fixtures/infrastructure-metrics-v2.json). Schema 3 adds network rates and schema 4 node upkeep
+ * alerts; schemas 1-3 are still read during rollout. A missing value stays null and is shown as "not reported", never as zero; an
  * unreachable source is unknown, never down.
  */
 import { HubApiError, isMissingRoute } from "./api";
@@ -12,6 +12,9 @@ export const EXPORTERS = ["node", "windows", "nvidia"] as const;
 export const SCRAPE_STATES = ["fresh", "stale", "unknown"] as const;
 export const SOURCE_STATES = ["not_configured", "ok", "partial", "unreachable"] as const;
 export const ASSOCIATIONS = ["matched", "unregistered", "ambiguous"] as const;
+/** Processing-node upkeep steps that need a person (node_exporter `ledgetop_upkeep_alert`). */
+export const UPKEEP_CHECKS = ["engine_update", "gpu", "os_reboot"] as const;
+export type UpkeepCheck = typeof UPKEEP_CHECKS[number];
 export const WARNINGS = ["invalid_target", "ambiguous_inventory", "unknown_exporter", "targets_truncated", "series_truncated", "query_failed"] as const;
 export type Exporter = typeof EXPORTERS[number];
 export type Warning = typeof WARNINGS[number];
@@ -24,7 +27,7 @@ export interface MachineTarget {
   labels: { host?: string; role?: string; env?: string }; up: boolean | null; last_scrape: string | null;
   state: typeof SCRAPE_STATES[number]; cpu_busy_ratio: number | null; mem_total_bytes: number | null;
   mem_available_bytes: number | null; uptime_seconds: number | null; disks: Disk[]; gpus: Gpu[]; top_processes: ProcessRow[];
-  net_rx_bytes_per_second: number | null; net_tx_bytes_per_second: number | null;
+  net_rx_bytes_per_second: number | null; net_tx_bytes_per_second: number | null; upkeep_alerts: UpkeepCheck[];
 }
 export interface MetricsSource { status: typeof SOURCE_STATES[number]; truncated: boolean; omitted_count: number | null; warnings: Warning[] }
 export interface MachineMetrics { generated_at: string; source: MetricsSource; targets: MachineTarget[] }
@@ -94,9 +97,14 @@ function mappedTarget(value: unknown): MachineTarget {
   return { ...metrics, host_key: metrics.labels.host ? `v1-host:${metrics.labels.host}` : `v1-device:${row.device_id}`,
     host_label: metrics.labels.host ?? null, association: "matched", device_id: row.device_id, probe_id: row.probe_id };
 }
-function discoveredTarget(value: unknown, network: boolean): MachineTarget {
+function upkeepChecks(value: unknown): UpkeepCheck[] {
+  const checks = list(value, UPKEEP_CHECKS.length).map(item => oneOf(item, UPKEEP_CHECKS));
+  if (checks.some((item, index) => index > 0 && checks[index - 1] >= item)) return invalid();
+  return checks;
+}
+function discoveredTarget(value: unknown, network: boolean, upkeep: boolean): MachineTarget {
   const row = record(value, ["host_key", "host_label", "association", "device_id", "probe_id", ...METRIC_KEYS,
-    ...(network ? ["net_rx_bytes_per_second", "net_tx_bytes_per_second"] : [])]);
+    ...(network ? ["net_rx_bytes_per_second", "net_tx_bytes_per_second"] : []), ...(upkeep ? ["upkeep_alerts"] : [])]);
   if (!isHistoryHostKey(row.host_key)) return invalid();
   const association = oneOf(row.association, ASSOCIATIONS);
   // Only a unique inventory match names a device; unregistered and ambiguous targets never do.
@@ -107,7 +115,8 @@ function discoveredTarget(value: unknown, network: boolean): MachineTarget {
   return { ...target(row), host_key: row.host_key, host_label: label, association,
     device_id: row.device_id as string | null, probe_id: row.probe_id as string | null,
     net_rx_bytes_per_second: network ? number(row.net_rx_bytes_per_second) : null,
-    net_tx_bytes_per_second: network ? number(row.net_tx_bytes_per_second) : null };
+    net_tx_bytes_per_second: network ? number(row.net_tx_bytes_per_second) : null,
+    upkeep_alerts: upkeep ? upkeepChecks(row.upkeep_alerts) : [] };
 }
 function target(row: Record<string, unknown>): MachineTarget {
   if (!row.labels || typeof row.labels !== "object" || Array.isArray(row.labels)) return invalid();
@@ -130,7 +139,7 @@ function target(row: Record<string, unknown>): MachineTarget {
     mem_available_bytes: available, uptime_seconds: number(row.uptime_seconds, { integer: true }),
     disks: list(row.disks, MAX_DISKS).map(disk), gpus: list(row.gpus, MAX_GPUS).map(gpu),
     top_processes: list(row.top_processes, MAX_PROCESSES).map(processRow),
-    net_rx_bytes_per_second: null, net_tx_bytes_per_second: null,
+    net_rx_bytes_per_second: null, net_tx_bytes_per_second: null, upkeep_alerts: [],
   };
 }
 function discoveredSource(value: unknown): MetricsSource {
@@ -144,11 +153,11 @@ function discoveredSource(value: unknown): MetricsSource {
 }
 export function parseMetrics(value: unknown): MachineMetrics {
   const row = record(value, ["schema_version", "generated_at", "source", "devices"]);
-  if (row.schema_version !== 1 && row.schema_version !== 2 && row.schema_version !== 3) return invalid();
-  const v2 = row.schema_version !== 1, network = row.schema_version === 3;
+  if (![1, 2, 3, 4].includes(row.schema_version as number)) return invalid();
+  const v2 = row.schema_version !== 1, network = (row.schema_version as number) >= 3, upkeep = row.schema_version === 4;
   const source: MetricsSource = v2 ? discoveredSource(row.source)
     : { status: oneOf(record(row.source, ["status"]).status, ["ok", "partial", "unreachable"] as const), truncated: false, omitted_count: 0, warnings: [] };
-  const targets = list(row.devices, MAX_TARGETS).map(item => v2 ? discoveredTarget(item, network) : mappedTarget(item));
+  const targets = list(row.devices, MAX_TARGETS).map(item => v2 ? discoveredTarget(item, network, upkeep) : mappedTarget(item));
   if (new Set(targets.map(item => `${item.job}\n${item.instance}`)).size !== targets.length) return invalid();
   // Not configured means nothing was fetched; unreachable keeps no stale rows.
   if ((source.status === "not_configured" || (v2 && source.status === "unreachable")) && targets.length > 0) return invalid();
@@ -318,6 +327,12 @@ export const percent = (ratio: number | null) => ratio === null ? "not reported"
 /** Warning text when the fullest disk shows 80% or more used, else null. Compares the shown, rounded percent. */
 export const diskAlert = (stats: QuickStats) => stats.disk && stats.diskRatio !== null && Math.round(stats.diskRatio * 100) >= 80
   ? `Disk ${percent(stats.diskRatio)} full on ${stats.disk.mount}${stats.reporting ? "" : " (last reading)"}` : null;
+const UPKEEP_TEXT: Record<UpkeepCheck, string> = {
+  engine_update: "Engine update failed", gpu: "GPU check failed", os_reboot: "OS reboot needs a person",
+};
+/** Upkeep steps on this machine that need a person, in a fixed order. */
+export const upkeepAlerts = (group: MachineGroup) =>
+  UPKEEP_CHECKS.filter(check => group.targets.some(item => item.upkeep_alerts.includes(check))).map(check => UPKEEP_TEXT[check]);
 export function formatUptime(seconds: number | null): string {
   if (seconds === null) return "not reported";
   const days = Math.floor(seconds / 86400), hours = Math.floor(seconds % 86400 / 3600), minutes = Math.floor(seconds % 3600 / 60);
