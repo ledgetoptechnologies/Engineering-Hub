@@ -69,6 +69,27 @@ def test_closed_owner_denies_write_but_allows_existing_repository_reads(enrolled
     assert repo.list_audit() == before
 
 
+def test_successor_owner_writes_and_fences_predecessor_repository(enrolled):
+    path, predecessor = enrolled
+    previous_epoch = predecessor.epoch
+    previous_repo = HubRepository(path, pilot_owner=predecessor)
+    task = previous_repo.create_task('human:123', 'engineering-hub', 'Writer handover', 'first')
+    predecessor.close()
+
+    with PilotOwner(path, allow_ephemeral_test_storage=True) as successor:
+        assert successor.previous_epoch == previous_epoch
+        assert successor.epoch != previous_epoch
+        repo = HubRepository(path, pilot_owner=successor)
+        claimed = repo.claim_task('codex', task['id'], task['revision'])
+        assert claimed['owner'] == 'codex'
+        audit = repo.list_audit()
+        assert len(audit) == 2
+
+        assert_denied(lambda: previous_repo.create_task('human:123', 'engineering-hub', 'Stale write', 'next'))
+        assert repo.list_tasks() == [claimed]
+        assert repo.list_audit() == audit
+
+
 @pytest.mark.parametrize('operation', ['create_task', 'append_run_event'])
 def test_enrolled_repository_cannot_mutate_without_its_capability(enrolled, operation):
     path, owner = enrolled
