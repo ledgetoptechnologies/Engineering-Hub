@@ -1,0 +1,207 @@
+# Inert template. Read README.md; do not include in any default apply or GitOps path.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: engineering-hub-state
+  namespace: engineering-hub
+spec:
+  # Prebind only to a restored Longhorn PV with reclaimPolicy: Retain.
+  storageClassName: longhorn-retain
+  volumeName: replace-with-restored-longhorn-pv
+  volumeMode: Filesystem
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 20Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: engineering-hub
+  namespace: engineering-hub
+spec:
+  replicas: 0 # Explicit owner cutover only. Never scale above one.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: engineering-hub
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: engineering-hub
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 1200
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 568
+        runAsGroup: 568
+        seccompProfile:
+          type: RuntimeDefault
+      imagePullSecrets:
+        - name: engineering-hub-registry
+      containers:
+        - name: hub
+          # Replace with the approved digest of docker/Dockerfile.hub-control.
+          image: ghcr.io/ledgetoptechnologies/engineering-hub-control@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          command: [python, -c]
+          args:
+            - |
+              import fcntl, os, sqlite3, stat, sys
+              from contextlib import closing
+              from pathlib import Path
+              from engineering_hub.deployment_config import load_deployment_config
+
+              def expect(path, predicate):
+                  info = path.lstat()
+                  if not predicate(info.st_mode):
+                      raise ValueError('unexpected state file type')
+                  return info
+
+              config = Path(sys.argv[sys.argv.index('--config') + 1])
+              root = config.parent
+              bus = root / 'agent-message-bus'
+              lock_fd = None
+              try:
+                  for directory in (root, bus, bus / 'files'):
+                      expect(directory, stat.S_ISDIR)
+                  marker = root / '.eh-restore-approved'
+                  marker_value = b'engineering-hub-k3s-v1\n'
+                  if (expect(marker, stat.S_ISREG).st_size != len(marker_value) or
+                          marker.read_bytes() != marker_value):
+                      raise ValueError('restore not admitted')
+                  lock_fd = os.open(root / '.eh-k3s-writer.lock',
+                                    os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+                  if not stat.S_ISREG(os.fstat(lock_fd).st_mode):
+                      raise ValueError('invalid writer lock')
+                  fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                  for path in (config, bus / 'audit.jsonl'):
+                      expect(path, stat.S_ISREG)
+                  hub_db, bus_db = root / 'hub.sqlite3', bus / 'messages.sqlite3'
+                  settings = load_deployment_config(config)
+                  if (settings.protected_ledger or settings.state_root != root or
+                          settings.hub_database != hub_db or settings.bus_paths != {
+                              'AGENT_BUS_DB': bus_db, 'AGENT_BUS_AUDIT': bus / 'audit.jsonl',
+                              'AGENT_BUS_FILE_ROOT': bus / 'files',
+                          }):
+                      raise ValueError('unrecognized state layout')
+                  for path, tables in ((hub_db, {'hub_entities', 'hub_outbox'}), (bus_db, {'messages'})):
+                      if expect(path, stat.S_ISREG).st_nlink != 1:
+                          raise ValueError('unexpected database link')
+                      with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=0)) as db:
+                          actual = {row[0] for row in db.execute('SELECT name FROM sqlite_schema WHERE type = ?', ('table',))}
+                          if not tables <= actual:
+                              raise ValueError('unrecognized existing database')
+                  os.set_inheritable(lock_fd, True)
+                  # Preserve this lock in the one packaged Hub process; never unlink its leaf.
+                  os.execvp(sys.argv[1], sys.argv[1:])
+              except (OSError, ValueError, sqlite3.Error):
+                  if lock_fd is not None:
+                      os.close(lock_fd)
+                  sys.exit('Hub startup refused: restore, state, or writer gate failed')
+            # Preserve the packaged ENTRYPOINT and pass the split-ingress settings argument.
+            - python
+            - -m
+            - engineering_hub
+            - --host
+            - 0.0.0.0
+            - --port
+            - '8770'
+            - --config
+            - /var/lib/hub/settings.json
+            - --browser-host
+            - 0.0.0.0
+          env:
+            - name: HERMES_TOKEN
+              valueFrom:
+                secretKeyRef: {name: engineering-hub-auth, key: HERMES_TOKEN}
+            - name: CODEX_TOKEN
+              valueFrom:
+                secretKeyRef: {name: engineering-hub-auth, key: CODEX_TOKEN}
+            - name: CLAUDE_TOKEN
+              valueFrom:
+                secretKeyRef: {name: engineering-hub-auth, key: CLAUDE_TOKEN}
+            - name: ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef: {name: engineering-hub-auth, key: ADMIN_TOKEN}
+            - name: HUB_BUS_STARTUP_CLEANUP
+              value: '0'
+          ports:
+            - {name: agents, containerPort: 8770, protocol: TCP}
+            - {name: browser, containerPort: 8771, protocol: TCP}
+          readinessProbe:
+            exec:
+              command:
+                - python
+                - -c
+                - |
+                  import http.client, json
+                  for port in (8770, 8771):
+                      conn = http.client.HTTPConnection('127.0.0.1', port, timeout=2)
+                      try:
+                          conn.request('GET', '/health')
+                          result = conn.getresponse()
+                          if result.status != 200 or json.loads(result.read(4096)).get('ok') is not True:
+                              raise SystemExit(1)
+                      finally:
+                          conn.close()
+            periodSeconds: 15
+            timeoutSeconds: 5
+          resources:
+            requests: {cpu: 250m, memory: 256Mi}
+            limits: {cpu: '1', memory: 512Mi}
+          volumeMounts:
+            - {name: state, mountPath: /var/lib/hub}
+      volumes:
+        - name: state
+          persistentVolumeClaim: {claimName: engineering-hub-state}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: engineering-hub-agents
+  namespace: engineering-hub
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: engineering-hub
+  ports:
+    - {name: agents, port: 8770, targetPort: agents, protocol: TCP}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: engineering-hub-browser
+  namespace: engineering-hub
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: engineering-hub
+  ports:
+    - {name: browser, port: 8771, targetPort: browser, protocol: TCP}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: engineering-hub-boundary
+  namespace: engineering-hub
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: engineering-hub
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              engineering-hub-access: browser-connector
+      ports:
+        - {protocol: TCP, port: 8771}
+  egress: []

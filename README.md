@@ -16,6 +16,11 @@ Use [the small deployment guide](docs/simple-hub-deployment.md) and
 [`compose.hub-unified.yaml`](compose.hub-unified.yaml), not the legacy standalone
 bus/control examples below.
 
+The [opt-in K3s production preparation](deployment/k3s/README.md) is an inert
+alternative for operator review. It documents a retained Longhorn restore,
+separate endpoints, production observations, and cutover/rollback gates. It
+does not supersede the current deployment or enable staging/production execution.
+
 - Agents: `http://192.168.50.80:8770/mcp`, with their existing separate tokens.
   No old-port alias or replacement empty message history.
 - Humans: `https://hub.ledgetoptechnologies.com`, through the existing tunnel to
