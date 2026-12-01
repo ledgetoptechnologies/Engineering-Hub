@@ -103,6 +103,13 @@ expiry times and performs no network probe. There is no arbitrary target URL,
 power control or automatic shutdown. Reconcile Hermes's historical device facts before
 import; old manual status labels are not current observations.
 
+The [opt-in production observer](../deployment/k3s/README.md#production-observation)
+reuses `hub_infrastructure_probe_record` for configured application readiness
+and Longhorn volume robustness. It pairs the actual metric with a fresh scrape
+at the same timestamp; ordinary exporter reachability below is not application
+health. It is an external one-shot client, disabled by default, with no new
+Hub scheduler, grants, or production inventory imported from staging.
+
 An optional `prometheus` object in the same settings file adds an on-demand
 `hub_infrastructure_refresh` tool for agents with `probe_write` and `read`:
 

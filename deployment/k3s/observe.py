@@ -1,0 +1,301 @@
+"""One bounded, operator-invoked production observation batch; no scheduler."""
+import argparse
+import asyncio
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+import ipaddress
+import json
+import math
+import os
+from pathlib import Path
+import re
+import sys
+from typing import Any
+
+
+UP = 'up'
+METRICS = {'application': 'probe_success', 'longhorn': 'longhorn_volume_robustness'}
+SOURCE_LABELS = {'application': 'Production application readiness', 'longhorn': 'Longhorn volume robustness'}
+APP_STATES: dict[float, str] = {0: 'unhealthy', 1: 'healthy'}
+VOLUME_STATES: dict[float, str] = {0: 'unknown', 1: 'healthy', 2: 'unhealthy', 3: 'unhealthy'}
+REGISTRY_STATES = {'healthy': 'ok', 'unhealthy': 'failed', 'unknown': 'unknown'}
+FRESH_SECONDS = 120
+MAX_REPLY = 2**20
+QUERY_SUFFIX = '{eh_environment="production"}[5m]'
+PROBE_TOOL = 'hub_infrastructure_probe_record'
+
+
+@dataclass(frozen=True)
+class Target:
+    kind: str
+    job: str
+    instance: str
+    device_id: str
+    probe_id: str
+    volume: str | None = None
+
+
+@dataclass(frozen=True)
+class Config:
+    enabled: bool
+    prometheus: str
+    hub: str
+    targets: tuple[Target, ...]
+
+
+@dataclass(frozen=True)
+class Report:
+    target: Target
+    reason: str
+    probe: dict | None = None
+
+
+def _require(condition):
+    if not condition:
+        raise ValueError('invalid production observation input')
+
+
+def _object(pairs):
+    result = {}
+    for key, value in pairs:
+        _require(key not in result)
+        result[key] = value
+    return result
+
+
+def _json(raw: bytes) -> Any:
+    def invalid_constant(_):
+        raise ValueError('nonfinite JSON constant')
+
+    return json.loads(raw, object_pairs_hook=_object, parse_constant=invalid_constant)
+
+
+def _origin(obj: Any):
+    _require(type(obj) is dict and set(obj) == {'scheme', 'address', 'port'})
+    scheme, port, literal = obj['scheme'], obj['port'], obj['address']
+    if scheme not in ('http', 'https') or type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError('invalid origin scheme or port')
+    if type(literal) is not str or '%' in literal:
+        raise ValueError('expected an unscoped literal IP address')
+    address = ipaddress.ip_address(literal)
+    _require(not address.is_unspecified and not address.is_multicast and not address.is_link_local)
+    host = f'[{address}]' if address.version == 6 else str(address)
+    return f'{scheme}://{host}:{port}'
+
+
+def load_config(path):
+    # JSON-compatible YAML, intentionally no YAML tags, aliases, or dependencies.
+    with path.open('rb') as file:
+        raw = file.read(16385)
+    _require(len(raw) <= 16384)
+    obj = _json(raw)
+    _require(type(obj) is dict and set(obj) == {'enabled', 'prometheus', 'hub', 'targets'})
+    _require(type(obj['enabled']) is bool and type(obj['targets']) is list and 1 <= len(obj['targets']) <= 32)
+    targets = []
+    for entry in obj['targets']:
+        _require(type(entry) is dict and entry.get('kind') in ('application', 'longhorn'))
+        keys = {'kind', 'job', 'instance', 'device_id', 'probe_id'}
+        if entry['kind'] == 'longhorn':
+            keys.add('volume')
+        _require(set(entry) == keys)
+        for key in keys - {'kind'}:
+            pattern = r'[a-z0-9][a-z0-9-]{0,63}' if key.endswith('_id') else r'[!-~]{1,128}'
+            _require(type(entry[key]) is str and re.fullmatch(pattern, entry[key]))
+        targets.append(Target(**entry))
+    _require(len({target.device_id for target in targets}) == len(targets))
+    _require(len({(t.kind, t.job, t.instance, t.volume) for t in targets}) == len(targets))
+    return Config(obj['enabled'], _origin(obj['prometheus']), _origin(obj['hub']), tuple(targets))
+
+
+def _matrix(raw):
+    _require(type(raw) is bytes and len(raw) <= MAX_REPLY)
+    obj = _json(raw)
+    _require(type(obj) is dict and obj.get('status') == 'success' and not obj.get('warnings'))
+    data: Any = obj.get('data')
+    _require(type(data) is dict and data.get('resultType') == 'matrix')
+    rows = data.get('result')
+    _require(type(rows) is list and len(rows) <= 2048 and all(
+        type(r) is dict and type(r.get('metric')) is dict for r in rows))
+    return rows
+
+
+def _latest(rows, target, *, volume=None):
+    labels = {'eh_environment': 'production', 'job': target.job, 'instance': target.instance}
+    if volume is not None:
+        labels['volume'] = volume
+    matches = [r for r in rows if all(r['metric'].get(k) == v for k, v in labels.items())]
+    if len(matches) != 1:
+        return None
+    values = matches[0].get('values')
+    if not isinstance(values, list) or not 1 <= len(values) <= 512 or matches[0].get('histograms'):
+        return None
+    previous = 0.0
+    for pair in values:
+        if (type(pair) is not list or len(pair) != 2 or type(pair[0]) not in (int, float)
+                or not previous < pair[0] < 253402300800 or type(pair[1]) is not str or len(pair[1]) > 32):
+            return None
+        previous = pair[0]
+    try:
+        stamp, text = values[-1]
+        value = float(text)
+    except ValueError:
+        return None
+    return (stamp, value) if math.isfinite(value) else None
+
+
+def _report(target, sources, now):
+    metric = METRICS[target.kind]
+    if sources[UP] is None:
+        return Report(target, 'source_unavailable')
+    up = _latest(sources[UP], target)
+    if up is None or up[0] > now.timestamp():
+        return Report(target, 'scrape_unobserved')
+    stamp, reachability = up
+    if stamp <= now.timestamp() - FRESH_SECONDS:
+        return Report(target, 'stale')
+    if reachability != 1:
+        status, reason = 'unknown', 'scrape_failed'
+    elif sources[metric] is None:
+        return Report(target, 'source_unavailable')
+    else:
+        signal = _latest(sources[metric], target, volume=target.volume)
+        if signal is None or signal[0] != stamp:
+            status, reason = 'unknown', 'no_paired_signal'
+        else:
+            states = APP_STATES if target.kind == 'application' else VOLUME_STATES
+            status = states.get(signal[1], 'unknown')
+            reason = 'signal_unknown' if status == 'unknown' else 'measured'
+    observed = datetime.fromtimestamp(stamp, timezone.utc)
+    return Report(target, reason, {
+        'probe_id': target.probe_id, 'source_label': SOURCE_LABELS[target.kind], 'status': status,
+        'observed_at': observed.isoformat(), 'valid_until': (observed + timedelta(seconds=FRESH_SECONDS)).isoformat(),
+    })
+
+
+async def collect(targets, fetch, now):
+    """Use original sample times, not API evaluation or collector wall time."""
+    sources = {}
+    for metric in dict.fromkeys([UP, *(METRICS[t.kind] for t in targets)]):
+        try:
+            sources[metric] = _matrix(await fetch(metric + QUERY_SUFFIX))
+        except (OSError, ValueError, RecursionError):
+            sources[metric] = None
+    return [_report(target, sources, now) for target in targets]
+
+
+def _tool_document(response):
+    if response.isError is not False:
+        return None
+    document = response.structuredContent
+    if document is None:
+        # The packaged unified MCP returns this tool's dict as one JSON text
+        # content block; also accept the SDK's structured representation.
+        if len(response.content) != 1 or response.content[0].type != 'text':
+            return None
+        text = response.content[0].text
+        if len(text) > 256 * 1024:
+            return None
+        try:
+            document = _json(text.encode('utf-8'))
+        except (ValueError, RecursionError):
+            return None
+    return document if type(document) is dict else None
+
+
+async def publish(reports, call_tool):
+    accepted = set()
+    for report in reports:
+        if report.probe is None:
+            continue
+        device_id = report.target.device_id
+        response = await call_tool(PROBE_TOOL, {'device_id': device_id, 'payload': report.probe})
+        document = _tool_document(response)
+        if document is None:
+            continue
+        # The tool returns get_device(), not the raw write DTO. Confirm the
+        # projected observation on the intended device, not just HTTP success.
+        device = document.get('device')
+        if type(device) is not dict or device.get('id') != device_id:
+            continue
+        observations = device.get('observations')
+        if type(observations) is not list:
+            continue
+        expected = {k: v for k, v in report.probe.items() if k != 'status'}
+        expected['state'] = REGISTRY_STATES[report.probe['status']]
+        matches = [item for item in observations if type(item) is dict
+                   and item.get('probe_id') == report.target.probe_id]
+        if len(matches) == 1 and all(matches[0].get(k) == v for k, v in expected.items()):
+            accepted.add(device_id)
+    return accepted
+
+
+async def observe(config, token, *, read_only):
+    import httpx
+
+    now = datetime.now(timezone.utc)
+    async with httpx.AsyncClient(base_url=config.prometheus, trust_env=False,
+                                 follow_redirects=False, timeout=5) as prometheus:
+        async def fetch(query):
+            try:
+                async with asyncio.timeout(10):
+                    async with prometheus.stream('GET', '/api/v1/query',
+                                                 params={'query': query, 'time': str(now.timestamp())},
+                                                 headers={'Accept-Encoding': 'identity'}) as response:
+                        response.raise_for_status()
+                        _require(response.headers.get('content-encoding', 'identity') == 'identity')
+                        raw = bytearray()
+                        async for chunk in response.aiter_raw():
+                            _require(len(raw) + len(chunk) <= MAX_REPLY)
+                            raw.extend(chunk)
+                        return bytes(raw)
+            except httpx.HTTPError:
+                raise OSError('Prometheus query unavailable') from None
+
+        reports = await collect(config.targets, fetch, now)
+    for report in reports:
+        print(json.dumps({'device_id': report.target.device_id, 'probe_id': report.target.probe_id,
+                          'reason': report.reason, 'observation': report.probe}), flush=True)
+    complete = all(r.reason == 'measured' for r in reports)
+    if read_only or not any(r.probe is not None for r in reports):
+        return 0 if complete else 1
+
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
+
+    async with asyncio.timeout(30):
+        async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=5,
+                                     headers={'Authorization': 'Bearer ' + token}) as client:
+            async with streamable_http_client(config.hub + '/mcp', http_client=client) as (read, write, _):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    accepted = await publish(reports, session.call_tool)
+    for report in reports:
+        if report.probe is not None:
+            print(json.dumps({'device_id': report.target.device_id,
+                              'write_confirmed': report.target.device_id in accepted}), flush=True)
+    return 0 if complete and len(accepted) == len(reports) else 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('config', type=Path, help='reviewed, private operator configuration')
+    parser.add_argument('--read-only', action='store_true', help='query Prometheus only; do not contact EH')
+    args = parser.parse_args()
+    try:
+        config = load_config(args.config)
+        _require(config.enabled)
+        token = '' if args.read_only else os.environ.get('EH_OBSERVER_TOKEN', '')
+        _require(args.read_only or re.fullmatch(r'[!-~]{1,1024}', token))
+    except (OSError, ValueError, RecursionError):
+        print('Production observer disabled or invalid configuration/credential', file=sys.stderr)
+        return 2
+    try:
+        return asyncio.run(observe(config, token, read_only=args.read_only))
+    except Exception:
+        # Do not output endpoints, remote text, credentials, or uncertain receipts.
+        print('Production observer batch did not complete; no automatic replay', file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

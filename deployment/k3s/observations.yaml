@@ -1,0 +1,13 @@
+{
+  "enabled": false,
+  "prometheus": {"scheme": "http", "address": "192.0.2.80", "port": 9090},
+  "hub": {"scheme": "http", "address": "192.0.2.81", "port": 8770},
+  "targets": [
+    {"kind": "application", "job": "production-readiness", "instance": "ledge-top-ops",
+     "device_id": "ledge-top-ops", "probe_id": "app-readiness"},
+    {"kind": "application", "job": "production-readiness", "instance": "other-service",
+     "device_id": "other-service", "probe_id": "app-readiness"},
+    {"kind": "longhorn", "job": "longhorn", "instance": "manager-a", "volume": "restored-hub-state",
+     "device_id": "longhorn-hub-state", "probe_id": "volume-robustness"}
+  ]
+}
