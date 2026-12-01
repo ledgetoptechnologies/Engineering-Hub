@@ -1,4 +1,5 @@
 """Owner controls on the real unified Hub; only synthetic local credentials."""
+import base64
 import hashlib
 import json
 import os
@@ -111,8 +112,8 @@ def test_owner_revokes_replaced_session_without_affecting_other_sessions(owner_a
         issued = response.json()
         return issued['session'], {'Authorization': 'Bearer ' + issued['token']}
 
-    device_secret = 'ehi_' + 'A' * 43
-    sibling_secret = 'ehi_' + 'B' * 43
+    device_secret = 'ehi_' + base64.urlsafe_b64encode(bytes(32)).decode().rstrip('=')
+    sibling_secret = 'ehi_' + base64.urlsafe_b64encode(bytes([1]) * 32).decode().rstrip('=')
     device_id = approve_device('Synthetic processing PC', device_secret)
     sibling_id = approve_device('Synthetic second PC', sibling_secret)
     old, old_headers = issue_session(device_secret, 'Original session')
