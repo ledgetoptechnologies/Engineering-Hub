@@ -1,5 +1,6 @@
 """Planning contracts only; actual container cutover is an explicit separate run."""
 import ast
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -11,6 +12,8 @@ import pytest
 IMAGE = 'ghcr.io/ledgetoptechnologies/engineering-hub-control:build-unified-test'
 COMMIT = 'a' * 40
 IMAGE_ID = 'sha256:' + 'c' * 64
+HISTORICAL_IMAGE = 'ghcr.io/ledgetoptechnologies/engineering-hub-control@sha256:' + 'e' * 64
+LOCAL_HOST = 'unix:///var/run/docker.sock'
 
 
 def load(monkeypatch):
@@ -172,3 +175,189 @@ def test_probe_compiles_and_records_all_tables_files_audit_before_canaries(monke
     assert "alias_tools = await http.post(alias_base+'/mcp',headers=same_session_headers,json=rpc)" in module.PROBE
     assert "hermes_endpoint = base if stage == 'seed' else alias_base" in module.PROBE
     assert "client('codex')" in module.PROBE
+
+
+@pytest.fixture
+def historical(monkeypatch):
+    module = load(monkeypatch)
+    for key in module.DOCKER_OVERRIDES:
+        monkeypatch.delenv(key, raising=False)
+    return module
+
+
+@pytest.mark.parametrize(('image', 'commit', 'context', 'overrides'), [
+    (IMAGE, COMMIT, 'fixture', {}),
+    (HISTORICAL_IMAGE, 'unknown', 'fixture', {}),
+    (HISTORICAL_IMAGE, COMMIT, '', {}),
+    (HISTORICAL_IMAGE, COMMIT, 'fixture', {'DOCKER_HOST': 'tcp://remote.invalid:2376'}),
+    (HISTORICAL_IMAGE, COMMIT, 'fixture', {'DOCKER_CONTEXT': 'inherited'}),
+    (HISTORICAL_IMAGE, COMMIT, 'fixture', {'DOCKER_CERT_PATH': 'inherited'}),
+])
+def test_historical_input_refusal_precedes_docker(monkeypatch, historical, image, commit, context, overrides):
+    for key, value in overrides.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(historical, 'run', lambda *a, **kw: pytest.fail('Docker must not be called'))
+    with pytest.raises(ValueError):
+        historical.historical_smoke(image, commit, context)
+
+
+@pytest.mark.parametrize('host', ['tcp://remote.invalid:2376', 'ssh://remote.invalid',
+                                 'npipe:////remote/pipe/docker_engine'])
+def test_historical_remote_context_refuses_before_daemon(monkeypatch, historical, host):
+    def run(*args, **kwargs):
+        assert args == ('docker', 'context', 'inspect', 'fixture')
+        return json.dumps([{'Name':'fixture', 'Endpoints':{'docker':{'Host':host}}}])
+
+    monkeypatch.setattr(historical, 'run', run)
+    with pytest.raises(RuntimeError, match='local Docker socket'):
+        historical.historical_smoke(HISTORICAL_IMAGE, COMMIT, 'fixture')
+
+
+@pytest.mark.parametrize(('identity', 'digests', 'revision'), [
+    ('', [HISTORICAL_IMAGE], COMMIT),
+    (IMAGE_ID, [], COMMIT),
+    (IMAGE_ID, [HISTORICAL_IMAGE], 'b' * 40),
+])
+def test_historical_mismatched_image_refuses_before_volume(monkeypatch, historical, identity, digests, revision):
+    docker = ('docker', '--host', LOCAL_HOST)
+    monkeypatch.setattr(historical, 'local_docker', lambda _: docker)
+
+    def run(*args, **kwargs):
+        assert args[:len(docker)] == docker
+        assert args[len(docker):len(docker)+2] == ('image', 'inspect')
+        return '\n'.join(map(json.dumps, (identity, digests, revision)))
+
+    monkeypatch.setattr(historical, 'run', run)
+    monkeypatch.setattr(historical, 'owned_exists', lambda *a, **kw: pytest.fail('No volume operation allowed'))
+    with pytest.raises(RuntimeError, match='Local image digest or OCI source revision'):
+        historical.historical_smoke(HISTORICAL_IMAGE, COMMIT, 'fixture')
+
+
+@pytest.mark.parametrize('refuse_stop', [False, True])
+def test_historical_isolated_lifecycle_and_owned_cleanup(monkeypatch, historical, refuse_stop):
+    docker = ('docker', '--host', LOCAL_HOST)
+    volumes, containers, calls = set(), {}, []
+    seed_receipt = {'message_sql':'historical', 'rows':{'messages':{'count':4}},
+                    'indexes':{'original':'definition'}}
+    migrated = {**seed_receipt, 'message_sql':'migrated', 'delivery':{'count':4}}
+    health = {'build_commit':COMMIT, 'agent_ports':[8770,8765], 'bus_push':'healthy'}
+
+    def run(*args, **kwargs):
+        if args == ('docker', 'context', 'inspect', 'fixture'):
+            return json.dumps([{'Name':'fixture', 'Endpoints':{'docker':{'Host':LOCAL_HOST}}}])
+        assert args[:len(docker)] == docker
+        cmd = args[len(docker):]
+        calls.append(cmd)
+        if cmd[0] == 'info':
+            return 'linux'
+        if cmd[:2] == ('image', 'inspect'):
+            return '\n'.join(map(json.dumps, (IMAGE_ID, [HISTORICAL_IMAGE], COMMIT)))
+        if cmd[:2] == ('volume', 'create'):
+            volumes.add(cmd[-1])
+        elif cmd[0] == 'run':
+            assert '--read-only' in cmd and '--publish' not in cmd
+            assert cmd[cmd.index('--pull') + 1] == 'never'
+            assert cmd[cmd.index('--network') + 1] == 'none'
+            assert cmd[cmd.index('--user') + 1] == '568:568'
+            assert IMAGE_ID in cmd and cmd.count('--mount') == 1
+            name = cmd[cmd.index('--name') + 1]
+            if name.endswith('-seed'):
+                assert '--no-healthcheck' in cmd and 'engineering_hub' not in cmd
+                assert kwargs['timeout'] == 30
+                containers[name] = False
+                return json.dumps({'stage':'seed', 'database':seed_receipt,
+                                   'fixture_sha256':hashlib.sha256(cmd[-1].encode()).hexdigest()})
+            assert 'HUB_BUS_STARTUP_CLEANUP=0' in cmd and '--unified-mcp' in cmd
+            containers[name] = True
+        elif cmd[0] == 'exec':
+            assert kwargs['timeout'] == 35
+            return json.dumps({'stage':cmd[-2], 'database':migrated, 'health':health})
+        elif cmd[:2] == ('container', 'inspect'):
+            return str(containers[cmd[-1]]).lower()
+        elif cmd[0] == 'kill':
+            assert cmd[1:3] == ('--signal', 'SIGTERM')
+            containers[cmd[-1]] = False
+        elif cmd[:2] == ('container', 'rm'):
+            assert len(cmd) == 3 and containers.pop(cmd[-1]) is False
+        elif cmd[:2] == ('volume', 'rm'):
+            assert not containers
+            volumes.remove(cmd[-1])
+        else:
+            pytest.fail(f'Unexpected fixture operation {cmd[:2]}')
+        return ''
+
+    def owns(kind, name, owner, *, docker):
+        assert docker == ('docker','--host',LOCAL_HOST)
+        assert owner in name
+        resources = containers if kind == 'container' else volumes
+        if refuse_stop and kind == 'container' and name.endswith('-seed') and name in resources:
+            raise RuntimeError('Release fixture ownership mismatch; not removed')
+        return name in resources
+
+    monkeypatch.setattr(historical, 'run', run)
+    monkeypatch.setattr(historical, 'owned_exists', owns)
+    if refuse_stop:
+        with pytest.raises(RuntimeError, match='ownership mismatch'):
+            historical.historical_smoke(HISTORICAL_IMAGE, COMMIT, 'fixture')
+        assert volumes and containers
+        assert not any(cmd[0] == 'kill' or cmd[1] == 'rm' for cmd in calls)
+    else:
+        report = historical.historical_smoke(HISTORICAL_IMAGE, COMMIT, 'fixture')
+        assert report['historical_schema_upgrade'] == 'passed'
+        assert report['cleanup'] == 'owned_containers_and_volume_removed'
+        assert [stage['stage'] for stage in report['stages']] == ['seed','cutover','recreate']
+        assert not volumes and not containers
+
+
+def test_historical_probe_records_original_and_reopened_sqlite_state(tmp_path, historical):
+    from agent_message_bus.database import MessageRepository
+    from agent_message_bus.files import FileRepository
+    from agent_message_bus.knowledge import KnowledgeRepository
+    from hub_legacy_upgrade_probe import capture, seed
+
+    root = Path(historical.__file__).parents[1]
+    sql = (root / 'tests' / 'fixtures' / 'legacy_bus_before_claude.sql').read_text(encoding='utf-8')
+    before = seed(tmp_path, sql)
+    database = tmp_path / 'legacy' / 'messages.sqlite3'
+    assert before['rows']['messages']['count'] == 4
+    assert 'delivery' not in before
+    assert 'idx_messages_custom' in before['indexes']
+
+    MessageRepository(database)
+    FileRepository(database, database.parent / 'files')
+    KnowledgeRepository(database)
+    after = capture(database, migrated=True)
+    assert after['rows'] == before['rows']
+    assert all(after['indexes'][name] == sql for name, sql in before['indexes'].items())
+    assert after['schema_sha256'] != before['schema_sha256']
+    assert after['delivery']['high_water'] == 4
+    MessageRepository(database)
+    FileRepository(database, database.parent / 'files')
+    KnowledgeRepository(database)
+    assert capture(database, migrated=True) == after
+
+
+def test_historical_probe_requests_only_loopback_health(monkeypatch, historical):
+    from io import BytesIO
+
+    import hub_legacy_upgrade_probe as probe
+
+    requests = []
+
+    def open_health(request, *, timeout):
+        assert request.get_header('Host') == 'hub.ledgetoptechnologies.com'
+        assert timeout == 1
+        requests.append(request.full_url)
+        state = {'ok':True, 'build_commit':COMMIT, 'service':'engineering-hub-control',
+                 'bus':{'push':{'state':'healthy'}}}
+        response = BytesIO(json.dumps(state).encode())
+        response.status = 200
+        return response
+
+    def build(proxy):
+        assert proxy.proxies == {}
+        return SimpleNamespace(open=open_health)
+
+    monkeypatch.setattr(probe, 'build_opener', build)
+    assert probe.health(COMMIT) == {'build_commit':COMMIT, 'agent_ports':[8770,8765], 'bus_push':'healthy'}
+    assert requests == ['http://127.0.0.1:8770/health', 'http://127.0.0.1:8765/health']

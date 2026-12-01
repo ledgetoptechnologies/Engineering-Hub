@@ -1,5 +1,6 @@
 import sqlite3
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 
@@ -31,51 +32,13 @@ def test_claude_is_a_valid_agent_for_recipient_validation(tmp_path):
 def test_legacy_schema_migration_preserves_messages_indexes_and_other_tables(tmp_path):
     path = tmp_path / "legacy.sqlite3"
     conn = sqlite3.connect(path)
-    conn.executescript("""
-        CREATE TABLE messages (
-            id TEXT PRIMARY KEY,
-            sender TEXT NOT NULL CHECK (sender IN ('hermes', 'codex')),
-            recipient TEXT NOT NULL CHECK (recipient IN ('hermes', 'codex')),
-            message_type TEXT NOT NULL,
-            priority TEXT NOT NULL DEFAULT 'normal' CHECK (priority IN ('low', 'normal', 'high', 'urgent')),
-            body_json TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'claimed', 'acknowledged', 'rejected')),
-            correlation_id TEXT,
-            requires_user_approval INTEGER NOT NULL DEFAULT 0 CHECK (requires_user_approval IN (0, 1)),
-            created_at TEXT NOT NULL,
-            claimed_by TEXT,
-            claim_expires_at TEXT,
-            acknowledged_at TEXT,
-            rejected_at TEXT,
-            rejection_reason TEXT
-        );
-        CREATE INDEX idx_messages_recipient_status_created ON messages (recipient, status, created_at);
-        CREATE INDEX idx_messages_claim_expiry ON messages (status, claim_expires_at);
-        CREATE INDEX idx_messages_retention ON messages (status, acknowledged_at, rejected_at);
-        CREATE INDEX idx_messages_custom ON messages (message_type, created_at DESC);
-        CREATE TABLE files (path TEXT PRIMARY KEY, size INTEGER NOT NULL, sha256 TEXT NOT NULL,
-            content_type TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
-        CREATE TABLE knowledge (project TEXT NOT NULL, path TEXT NOT NULL, title TEXT NOT NULL,
-            content TEXT NOT NULL, version INTEGER NOT NULL, sha256 TEXT NOT NULL,
-            created_by TEXT NOT NULL, updated_by TEXT NOT NULL, created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL, PRIMARY KEY (project, path));
-    """)
-    legacy_rows = [
-        ("pending", "hermes", "codex", "pending", "trace-pending", "2024-01-01T00:00:00Z", None, None, None, None, None),
-        ("claimed", "hermes", "codex", "claimed", "trace-claimed", "2024-01-02T00:00:00Z", "codex", "2024-01-02T00:10:00Z", None, None, None),
-        ("acked", "codex", "hermes", "acknowledged", "trace-acked", "2024-01-03T00:00:00Z", "hermes", None, "2024-01-03T00:01:00Z", None, None),
-        ("rejected", "codex", "hermes", "rejected", "trace-rejected", "2024-01-04T00:00:00Z", "hermes", None, None, "2024-01-04T00:02:00Z", "kept reason"),
-    ]
-    for message_id, sender, recipient, status, correlation_id, created_at, claimed_by, expires, acked, rejected, reason in legacy_rows:
-        conn.execute("""INSERT INTO messages
-            (id, sender, recipient, message_type, body_json, status, correlation_id, created_at,
-             claimed_by, claim_expires_at, acknowledged_at, rejected_at, rejection_reason)
-            VALUES (?, ?, ?, 'legacy', '{}', ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (message_id, sender, recipient, status, correlation_id, created_at,
-             claimed_by, expires, acked, rejected, reason))
-    conn.execute("INSERT INTO files VALUES ('kept.txt', 4, 'digest', 'text/plain', 'created', 'updated')")
-    conn.execute("""INSERT INTO knowledge VALUES ('project', 'notes.md', 'Notes', 'content', 3,
-        'knowledge-digest', 'hermes', 'codex', 'k-created', 'k-updated')""")
+    fixture = Path(__file__).with_name("fixtures") / "legacy_bus_before_claude.sql"
+    conn.executescript(fixture.read_text(encoding="utf-8"))
+    projection = """SELECT id, sender, recipient, message_type, priority, body_json,
+        status, correlation_id, requires_user_approval, created_at, claimed_by, claim_expires_at,
+        acknowledged_at, rejected_at, rejection_reason FROM messages ORDER BY id"""
+    legacy_rows = conn.execute(projection).fetchall()
+    assert {row[6] for row in legacy_rows} == {"pending", "claimed", "acknowledged", "rejected"}
     before_indexes = {row[0]: row[1] for row in conn.execute(
         "SELECT name, sql FROM sqlite_master WHERE type='index' AND tbl_name='messages' AND sql IS NOT NULL")}
     conn.commit()
@@ -83,13 +46,7 @@ def test_legacy_schema_migration_preserves_messages_indexes_and_other_tables(tmp
 
     repo = MessageRepository(path)
     with repo.connect() as migrated:
-        after_rows = migrated.execute("""SELECT id, sender, recipient, message_type, priority, body_json,
-            status, correlation_id, requires_user_approval, created_at, claimed_by, claim_expires_at,
-            acknowledged_at, rejected_at, rejection_reason FROM messages ORDER BY id""").fetchall()
-        assert [tuple(row) for row in after_rows] == sorted([
-            (row[0], row[1], row[2], "legacy", "normal", "{}", row[3], row[4], 0,
-             row[5], row[6], row[7], row[8], row[9], row[10]) for row in legacy_rows
-        ])
+        assert [tuple(row) for row in migrated.execute(projection)] == legacy_rows
         after_indexes = {row[0]: row[1] for row in migrated.execute(
             "SELECT name, sql FROM sqlite_master WHERE type='index' AND tbl_name='messages' AND sql IS NOT NULL")}
         assert all(after_indexes[name] == sql for name, sql in before_indexes.items())

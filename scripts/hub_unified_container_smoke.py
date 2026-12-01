@@ -3,9 +3,16 @@
 The legacy process is the candidate image's bus implementation, not a copy of
 the currently deployed older image. This is not TrueNAS, reboot or agent-wake
 acceptance. Only locally present, explicitly selected Hub artifacts are used.
+
+The optional historical-schema mode seeds a fixed SQL fixture instead of
+running the candidate's bus for the seed stage. It requires an immutable GHCR
+digest and an explicitly selected local Docker context on an admitted engine.
 """
 import argparse
+import hashlib
 import json
+import os
+from pathlib import Path
 import re
 import time
 import uuid
@@ -204,15 +211,16 @@ asyncio.run(main())
 '''
 
 
-def stop_owned(name, owner):
+def stop_owned(name, owner, *, docker=('docker',), owns=None):
     """Graceful stop only; never force-remove a still-running application."""
-    if not owned_exists('container', name, owner):
+    owns = owned_exists if owns is None else owns
+    if not owns('container', name, owner):
         return
-    running = run('docker', 'container', 'inspect', '--format', '{{.State.Running}}', name)
+    running = run(*docker, 'container', 'inspect', '--format', '{{.State.Running}}', name)
     if running == 'true':
-        run('docker', 'kill', '--signal', 'SIGTERM', name)
+        run(*docker, 'kill', '--signal', 'SIGTERM', name)
         deadline = time.monotonic() + 35
-        while run('docker', 'container', 'inspect', '--format', '{{.State.Running}}', name) == 'true':
+        while run(*docker, 'container', 'inspect', '--format', '{{.State.Running}}', name) == 'true':
             if time.monotonic() >= deadline:
                 raise RuntimeError('Owned fixture has not drained; retained without force-removal')
             time.sleep(.2)
@@ -220,20 +228,55 @@ def stop_owned(name, owner):
         raise RuntimeError('Owned fixture state unavailable; retained')
     # Verify again after the bounded drain. Never call the older fixture helper
     # whose container-removal branch uses rm -f, even for a stopped object.
-    if not owned_exists('container', name, owner):
+    if not owns('container', name, owner):
         return
-    if run('docker', 'container', 'inspect', '--format', '{{.State.Running}}', name) != 'false':
+    if run(*docker, 'container', 'inspect', '--format', '{{.State.Running}}', name) != 'false':
         raise RuntimeError('Owned fixture is not confirmed stopped; retained')
-    run('docker', 'container', 'rm', name)
-    if owned_exists('container', name, owner):
+    run(*docker, 'container', 'rm', name)
+    if owns('container', name, owner):
         raise RuntimeError('Owned stopped fixture remains after removal')
 
 
-def remove_owned_volume(name, owner):
-    if owned_exists('volume', name, owner):
-        run('docker', 'volume', 'rm', name)
-        if owned_exists('volume', name, owner):
+def remove_owned_volume(name, owner, *, docker=('docker',), owns=None):
+    owns = owned_exists if owns is None else owns
+    if owns('volume', name, owner):
+        run(*docker, 'volume', 'rm', name)
+        if owns('volume', name, owner):
             raise RuntimeError('Owned fixture volume remains after removal')
+
+
+FIXTURE_ENV = {
+    'AGENT_BUS_DB':'/var/lib/hub/legacy/messages.sqlite3',
+    'AGENT_BUS_AUDIT':'/var/lib/hub/legacy/audit.jsonl',
+    'AGENT_BUS_FILE_ROOT':'/var/lib/hub/legacy/files',
+    'AGENT_BUS_ALLOWED_HOSTS':'hub.ledgetoptechnologies.com',
+    'HUB_DB':'/var/lib/hub/hub.sqlite3',
+    'HUB_BASE_URL':'https://hub.ledgetoptechnologies.com',
+    'HUB_HUMAN_AUTH_MODE':'cloudflare_access',
+    'HUB_CF_ACCESS_ISSUER':'https://synthetic.cloudflareaccess.com',
+    'HUB_CF_ACCESS_AUDIENCE':'synthetic-unified-only',
+    'HUB_CF_ACCESS_ALLOWED_EMAILS':'fixture@example.invalid',
+    'HUB_PRIVATE_BROWSER_SOCKET':'/tmp/hub-browser.sock',
+    'HERMES_TOKEN':'synthetic-unified-hermes-only',
+    'CODEX_TOKEN':'synthetic-unified-codex-only',
+    'CLAUDE_TOKEN':'synthetic-unified-claude-only',
+}
+UNIFIED_ARGS = ('-m','engineering_hub','--split-ingress','--unified-mcp',
+                '--host','127.0.0.1','--port','8770','--browser-port','8771',
+                '--agent-alias-port','8765')
+
+
+def fixture_command(docker, name, owner, volume, env, *, detached=True):
+    command = [*docker,'run']
+    command.extend(['-d'] if detached else ['--no-healthcheck'])
+    command.extend(['--pull','never','--name',name,'--label','hub.release-owner='+owner,
+        '--network','none','--user','568:568','--read-only','--cap-drop','ALL','--entrypoint','python',
+        '--security-opt','no-new-privileges:true','--memory','512m','--memory-swap','512m',
+        '--cpus','1','--pids-limit','128','--tmpfs','/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777',
+        '--mount','type=volume,source='+volume+',target=/var/lib/hub'])
+    for key, value in env.items():
+        command.extend(['-e', key + '=' + value])
+    return command
 
 
 def smoke(image, commit):
@@ -252,37 +295,13 @@ def smoke(image, commit):
         for stage in ('seed','cutover','recreate'):
             name = 'hub-unified-'+owner+'-'+stage
             names.append(name)
-            env = {
-                'AGENT_BUS_DB':'/var/lib/hub/legacy/messages.sqlite3',
-                'AGENT_BUS_AUDIT':'/var/lib/hub/legacy/audit.jsonl',
-                'AGENT_BUS_FILE_ROOT':'/var/lib/hub/legacy/files',
-                'AGENT_BUS_ALLOWED_HOSTS':'hub.ledgetoptechnologies.com',
-                'HUB_DB':'/var/lib/hub/hub.sqlite3',
-                'HUB_BASE_URL':'https://hub.ledgetoptechnologies.com',
-                'HUB_HUMAN_AUTH_MODE':'cloudflare_access',
-                'HUB_CF_ACCESS_ISSUER':'https://synthetic.cloudflareaccess.com',
-                'HUB_CF_ACCESS_AUDIENCE':'synthetic-unified-only',
-                'HUB_CF_ACCESS_ALLOWED_EMAILS':'fixture@example.invalid',
-                'HUB_PRIVATE_BROWSER_SOCKET':'/tmp/hub-browser.sock',
-                'HERMES_TOKEN':'synthetic-unified-hermes-only',
-                'CODEX_TOKEN':'synthetic-unified-codex-only',
-                'CLAUDE_TOKEN':'synthetic-unified-claude-only',
-            }
-            command = ['docker','run','-d','--pull','never','--name',name,'--label','hub.release-owner='+owner,
-                '--network','none','--user','568:568','--read-only','--cap-drop','ALL','--entrypoint','python',
-                '--security-opt','no-new-privileges:true','--memory','512m','--memory-swap','512m',
-                '--cpus','1','--pids-limit','128','--tmpfs','/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777',
-                '--mount','type=volume,source='+volume+',target=/var/lib/hub']
-            for key,value in env.items():
-                command.extend(['-e',key+'='+value])
+            command = fixture_command(('docker',), name, owner, volume, FIXTURE_ENV)
             command.append(image_id)
             if stage == 'seed':
                 command.extend(['-m','uvicorn','agent_message_bus.app:app','--host','127.0.0.1',
                                 '--port','8770','--no-access-log','--no-proxy-headers'])
             else:
-                command.extend(['-m','engineering_hub','--split-ingress','--unified-mcp',
-                                '--host','127.0.0.1','--port','8770','--browser-port','8771',
-                                '--agent-alias-port','8765'])
+                command.extend(UNIFIED_ARGS)
             run(*command)
             report = json.loads(run('docker','exec',name,'python','-c',PROBE,stage,commit,timeout=55))
             assert report['stage'] == stage and report['preservation'] == 'passed'
@@ -306,9 +325,118 @@ def smoke(image, commit):
         remove_owned_volume(volume,owner)
 
 
+LOCAL_DOCKER_HOSTS = {
+    'unix:///var/run/docker.sock', 'unix:///run/docker.sock',
+    'npipe:////./pipe/dockerDesktopLinuxEngine', 'npipe:////./pipe/docker_engine',
+}
+DOCKER_OVERRIDES = (
+    'DOCKER_HOST', 'DOCKER_CONTEXT', 'DOCKER_CONFIG', 'DOCKER_TLS', 'DOCKER_TLS_VERIFY',
+    'DOCKER_CERT_PATH', 'DOCKER_SSH_COMMAND',
+)
+
+
+def local_docker(context):
+    if not context or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', context):
+        raise ValueError('Select an explicit local Docker context for the historical fixture')
+    if any(os.environ.get(name) for name in DOCKER_OVERRIDES):
+        raise ValueError('Unset inherited Docker endpoint or credential configuration before this fixture')
+    # Context inspection reads local CLI metadata. Only the verified endpoint
+    # is used for every subsequent daemon command, including cleanup.
+    contexts = json.loads(run('docker', 'context', 'inspect', context))
+    if len(contexts) != 1 or contexts[0].get('Name') != context:
+        raise RuntimeError('Cannot verify the requested Docker context')
+    endpoint = contexts[0].get('Endpoints', {}).get('docker', {})
+    host = endpoint.get('Host')
+    if host not in LOCAL_DOCKER_HOSTS or endpoint.get('SkipTLSVerify', False) is not False:
+        raise RuntimeError('Historical fixture requires a local Docker socket or named pipe')
+    docker = ('docker', '--host', host)
+    if run(*docker, 'info', '--format', '{{.OSType}}') != 'linux':
+        raise RuntimeError('Historical fixture requires an isolated Linux Docker engine')
+    return docker
+
+
+def historical_smoke(image, commit, context):
+    if not re.fullmatch(r'ghcr\.io/ledgetoptechnologies/engineering-hub-control@sha256:[a-f0-9]{64}', image):
+        raise ValueError('Historical fixture requires an exact GHCR digest')
+    if not re.fullmatch(r'[a-f0-9]{40}', commit):
+        raise ValueError('Expected exact source commit')
+    directory = Path(__file__).resolve().parent
+    seed = (directory.parent / 'tests' / 'fixtures' / 'legacy_bus_before_claude.sql').read_text(encoding='utf-8')
+    source = (directory / 'hub_legacy_upgrade_probe.py').read_text(encoding='utf-8')
+    fixture_sha256 = hashlib.sha256(seed.encode()).hexdigest()
+    docker = local_docker(context)
+    fields = ('{{json .Id}}\n{{json .RepoDigests}}\n'
+              '{{json (index .Config.Labels "org.opencontainers.image.revision")}}')
+    image_id, digests, revision = map(json.loads, run(*docker, 'image', 'inspect', '--format', fields, image).splitlines())
+    if (not isinstance(image_id, str) or not re.fullmatch(r'sha256:[a-f0-9]{64}', image_id)
+            or not isinstance(digests, list) or image not in digests or revision != commit):
+        raise RuntimeError('Local image digest or OCI source revision did not match')
+
+    def owns(kind, name, owner):
+        return owned_exists(kind, name, owner, docker=docker)
+
+    owner = uuid.uuid4().hex
+    volume = 'hub-unified-history-' + owner
+    if owns('volume', volume, owner):
+        raise RuntimeError('Historical fixture volume already exists')
+    names, reports = [], []
+    try:
+        run(*docker, 'volume', 'create', '--driver', 'local', '--label', 'hub.release-owner='+owner, volume)
+        for stage in ('seed', 'cutover', 'recreate'):
+            name = 'hub-unified-history-' + owner + '-' + stage
+            if owns('container', name, owner) or not owns('volume', volume, owner):
+                raise RuntimeError('Historical fixture container or volume is not ready')
+            names.append(name)
+            if stage == 'seed':
+                command = fixture_command(docker, name, owner, volume, {}, detached=False)
+                raw = run(*command, image_id, '-c', source, stage, seed, timeout=30)
+            else:
+                env = dict(FIXTURE_ENV, HUB_BUS_STARTUP_CLEANUP='0')
+                command = fixture_command(docker, name, owner, volume, env)
+                run(*command, image_id, *UNIFIED_ARGS)
+                if not owns('container', name, owner):
+                    raise RuntimeError('Historical fixture service is not owned')
+                raw = run(*docker, 'exec', name, 'python', '-c', source, stage, commit, timeout=35)
+            report = json.loads(raw)
+            if report.get('stage') != stage:
+                raise RuntimeError('Historical fixture returned the wrong stage')
+            database = report['database']
+            if stage == 'seed':
+                if report.get('fixture_sha256') != fixture_sha256:
+                    raise RuntimeError('Unexpected historical fixture digest')
+            else:
+                original = reports[0]['database']
+                if (report.get('health') != {'build_commit': commit, 'agent_ports': [8770, 8765], 'bus_push': 'healthy'}
+                        or database['rows'] != original['rows']
+                        or any(database['indexes'].get(key) != sql for key, sql in original['indexes'].items())):
+                    raise RuntimeError('Historical fixture rows, original indexes or health changed')
+                if stage == 'recreate' and database != reports[1]['database']:
+                    raise RuntimeError('Historical fixture schema or delivery sequence changed after recreate')
+            reports.append(report)
+            stop_owned(name, owner, docker=docker, owns=owns)
+            names.remove(name)
+    finally:
+        for name in names:
+            stop_owned(name, owner, docker=docker, owns=owns)
+        remove_owned_volume(volume, owner, docker=docker, owns=owns)
+    return {'source_commit': commit, 'image': image, 'resolved_image_id': image_id,
+            'historical_schema_upgrade': 'passed', 'stages': reports,
+            'fixture_source_blob': '103ad2676e528ca96be290c35dd85874d51a7b40', 'fixture_sha256': fixture_sha256,
+            'network': 'none', 'cleanup': 'owned_containers_and_volume_removed',
+            'production_state': 'never_opened'}
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--image',required=True)
     parser.add_argument('--commit',required=True)
+    parser.add_argument('--historical-schema', action='store_true',
+                        help='Opt-in historical upgrade using an admitted isolated local synthetic engine')
+    parser.add_argument('--docker-context', help='Explicit local Docker context for --historical-schema')
     args = parser.parse_args()
-    print(json.dumps(smoke(args.image,args.commit)))
+    if args.historical_schema:
+        print(json.dumps(historical_smoke(args.image, args.commit, args.docker_context)))
+    else:
+        if args.docker_context is not None:
+            parser.error('--docker-context requires --historical-schema')
+        print(json.dumps(smoke(args.image,args.commit)))

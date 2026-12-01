@@ -16,9 +16,9 @@ def run(*args, timeout=60):
         raise RuntimeError('Release fixture command failed: ' + (error.stderr or '')[:4096]) from None
 
 
-def owned_exists(kind, name, owner):
+def owned_exists(kind, name, owner, *, docker=('docker',)):
     label = '.Config.Labels' if kind == 'container' else '.Labels'
-    result = subprocess.run(['docker', kind, 'inspect', '--format',
+    result = subprocess.run([*docker, kind, 'inspect', '--format',
                              '{{index ' + label + ' "hub.release-owner"}}', name],
                             capture_output=True, text=True, timeout=15)
     if result.returncode == 0:
