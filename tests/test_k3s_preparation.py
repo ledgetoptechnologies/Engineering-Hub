@@ -77,6 +77,8 @@ class DeploymentTests(unittest.TestCase):
 
     @unittest.skipUnless(find_spec('engineering_hub'), 'requires the packaged settings contract')
     def test_startup_guard_refuses_blank_lookalikes_and_a_second_writer(self):
+        from engineering_hub.deployment_config import load_deployment_config
+
         docs = deployment()
         self.assertTrue(docs, 'no deployment guard runs before unified Hub opens state')
         container = next(d for d in docs if d['kind'] == 'Deployment')['spec']['template']['spec']['containers'][0]
@@ -114,11 +116,13 @@ class DeploymentTests(unittest.TestCase):
                     with closing(sqlite3.connect(db_file)) as db:
                         for table in tables:
                             db.execute(f'CREATE TABLE {table} (id)')
-                for invalid in ({}, ordinary | {'agent_allowed_ips': ['not-an-ip']}, ordinary | {
-                    'schema_version': 2, 'storage': {'layout': 'protected-ledger-v1'},
-                }):
-                    with self.subTest(settings=invalid):
-                        settings.write_text(json.dumps(invalid))
+                protected = ordinary | {'schema_version': 2, 'storage': {'layout': 'protected-ledger-v1'}}
+                for fixture in ({}, ordinary | {'agent_allowed_ips': ['not-an-ip']}, protected):
+                    with self.subTest(settings=fixture):
+                        settings.write_text(json.dumps(fixture))
+                        if fixture is protected:
+                            # A parser rejection would not exercise the wrapper's layout gate.
+                            self.assertTrue(load_deployment_config(settings).protected_ledger)
                         namespace = {}
                         try:
                             with self.assertRaisesRegex(SystemExit, 'Hub startup refused'):
@@ -177,7 +181,7 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
         from deployment.k3s import observe
         return observe
 
-    async def exercise(self, change=lambda _: None):
+    async def exercise(self, change=lambda _: None, *, now=NOW):
         observer = self.observer()
         config = observer.load_config(K3S / 'observations.yaml')
         self.assertFalse(config.enabled)
@@ -191,7 +195,7 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
             return json.dumps({'status': 'success', 'data': {'resultType': shape,
                                'result': fixtures[query]}}).encode()
 
-        reports = await observer.collect(config.targets, fetch, NOW)
+        reports = await observer.collect(config.targets, fetch, now)
         return observer, {r.target.device_id: r for r in reports}
 
     async def test_application_assertion_and_volume_robustness_reach_existing_mcp_tool(self):
@@ -213,7 +217,14 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
                     'probe_id': 'app-readiness', 'source_label': 'Production application readiness',
                     'state': 'stale', 'observed_at': '2026-10-20T11:50:00+00:00',
                     'valid_until': '2026-10-20T11:52:00+00:00',
-                }] if arguments['device_id'] == 'ledge-top-ops' else []
+                }] if arguments['device_id'] == 'ledge-top-ops' else [{
+                    'probe_id': 'other-probe', 'source_label': 'Unrelated probe',
+                    'state': 'stale', 'observed_at': '2026-10-20T11:50:00+00:00',
+                    'valid_until': '2026-10-20T11:52:00+00:00',
+                }, {
+                    'probe_id': 'unknown-probe', 'source_label': None, 'state': 'unknown',
+                    'observed_at': None, 'valid_until': None,
+                }]
                 return SimpleNamespace(isError=False, structuredContent={
                     'device': {'id': arguments['device_id'], 'retired': False, 'observations': older},
                 })
@@ -235,6 +246,7 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
         report = reports['ledge-top-ops']
         assert report.probe is not None
         observation = {k: v for k, v in report.probe.items() if k != 'status'} | {'state': 'ok'}
+        unrelated = observation | {'probe_id': 'other-probe'}
         device = {'id': 'ledge-top-ops', 'retired': False}
         for read in (
             None,
@@ -246,6 +258,12 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
             device | {'observations': [observation | {'observed_at': '2026-10-20T11:59:31+00:00'}]},
             device | {'observations': [observation | {'state': 'failed'}]},
             device | {'observations': [observation | {'observed_at': '2026-10-20T06:59:30-05:00'}]},
+            device | {'observations': [{'probe_id': 'other-probe'}]},
+            device | {'observations': [unrelated | {'state': 'healthy'}]},
+            device | {'observations': [unrelated | {'source_label': ' '}]},
+            device | {'observations': [unrelated | {'valid_until': unrelated['observed_at']}]},
+            device | {'observations': [unrelated | {'observed_at': '2026-10-20T11:59:30'}]},
+            device | {'observations': [unrelated | {'state': 'unknown', 'source_label': None}]},
         ):
             with self.subTest(read=read):
                 calls = []
@@ -299,6 +317,25 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
             fixtures[PRESENCE_QUERY][0]))
         self.assertIsNone(reports['ledge-top-ops'].probe)
 
+    async def test_instant_presence_requires_the_requested_millisecond(self):
+        now = NOW.replace(microsecond=123600)
+
+        def vector_times(fixtures):
+            # Prometheus rounds the requested .123600 seconds to .124 in its vector.
+            for row, offset in zip(fixtures[PRESENCE_QUERY], (.123, .124, .1241), strict=True):
+                row['value'][0] = NOW.timestamp() + offset
+
+        _, reports = await self.exercise(vector_times, now=now)
+        for device in ('ledge-top-ops', 'longhorn-hub-state'):
+            with self.subTest(device=device):
+                self.assertIsNone(reports[device].probe)
+                self.assertEqual(reports[device].reason, 'scrape_unobserved')
+        self.assertEqual(reports['other-service'].probe, {
+            'probe_id': 'app-readiness', 'source_label': 'Production application readiness',
+            'status': 'unhealthy', 'observed_at': '2026-10-20T11:59:30+00:00',
+            'valid_until': '2026-10-20T12:01:30+00:00',
+        })
+
     @unittest.skipUnless(find_spec('mcp') and find_spec('engineering_hub'),
                          'requires the project locked runtime; no installation via system Python')
     async def test_real_unified_mcp_records_production_fixture_through_private_listener(self):
@@ -325,7 +362,7 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
         requests = []
         tools = []
         dropped = False
-        evaluation_time = datetime.now(timezone.utc)
+        evaluation_time = datetime.now(timezone.utc).replace(microsecond=123600)
 
         class FixedClock(datetime):
             @classmethod
@@ -354,12 +391,13 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
             query = request.url.params['query']
             series = fixture[query]
             evaluation = float(request.url.params['time'])
+            self.assertEqual(evaluation, evaluation_time.timestamp())
             if query == PRESENCE_QUERY:
                 shape = 'vector'
-                rows = [dict(row, value=[evaluation, row['value'][1]]) for row in series]
+                rows = [dict(row, value=[int(evaluation) + .124, row['value'][1]]) for row in series]
             else:
                 shape = 'matrix'
-                rows = [dict(row, values=[[evaluation - 30, row['values'][0][1]]]) for row in series]
+                rows = [dict(row, values=[[int(evaluation) - 30, row['values'][0][1]]]) for row in series]
             raw = json.dumps({'status': 'success', 'data': {
                 'resultType': shape, 'result': rows,
             }}).encode()

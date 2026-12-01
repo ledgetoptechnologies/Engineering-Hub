@@ -150,14 +150,18 @@ def _report(target, sources, presence, now):
     metric = METRICS[target.kind]
     if sources[UP] is None or presence is None:
         return Report(target, 'source_unavailable')
+    evaluation = now.timestamp()
     up = _latest(sources[UP], target)
-    if up is None or up[0] > now.timestamp():
+    if up is None or up[0] > evaluation:
         return Report(target, 'scrape_unobserved')
     stamp, reachability = up
-    if stamp <= now.timestamp() - FRESH_SECONDS:
+    if stamp <= evaluation - FRESH_SECONDS:
         return Report(target, 'stale')
     current = _latest(presence, target, instant=True)
-    if current is None or current[1] != reachability:
+    # Prometheus rounds fractional Unix query seconds to the nearest millisecond.
+    fraction, seconds = math.modf(evaluation)
+    vector_time = seconds + math.floor(fraction * 1000 + 0.5) / 1000
+    if current != (vector_time, reachability):
         return Report(target, 'scrape_unobserved')
     if reachability != 1:
         status, reason = 'unknown', 'scrape_failed'
@@ -214,6 +218,33 @@ def _tool_document(response):
     return document if type(document) is dict else None
 
 
+def _registry_time(text):
+    _require(type(text) is str and len(text) <= 40)
+    stamp = datetime.fromisoformat(text)
+    _require(stamp.utcoffset() is not None)
+    return stamp.astimezone(timezone.utc)
+
+
+def _valid_registry_observation(item):
+    # InfrastructureService._device projects readings and probe_state's null
+    # unknown sentinel into the same five-field wire shape.
+    if type(item) is not dict or set(item) != {'probe_id', 'source_label', 'state', 'observed_at', 'valid_until'}:
+        return False
+    label, state = item['source_label'], item['state']
+    observed, valid = item['observed_at'], item['valid_until']
+    if state == 'unknown' and label is None and observed is None and valid is None:
+        return True
+    if (state not in ('ok', 'failed', 'unknown', 'stale') or type(label) is not str
+            or len(label) > 100 or not label.strip()
+            or any(ord(char) < 32 or ord(char) == 127 for char in label)):
+        return False
+    try:
+        label.encode('utf-8')
+        return _registry_time(observed) < _registry_time(valid)
+    except (ValueError, OverflowError):
+        return False
+
+
 def _probe_matches(response, target):
     document = _tool_document(response)
     device = document.get('device') if document is not None else None
@@ -225,19 +256,14 @@ def _probe_matches(response, target):
         return None
     by_id = {}
     for item in observations:
-        probe_id = item.get('probe_id') if type(item) is dict else None
-        if (not isinstance(probe_id, str) or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,63}', probe_id)
+        if not _valid_registry_observation(item):
+            return None
+        probe_id = item['probe_id']
+        if (type(probe_id) is not str or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,63}', probe_id)
                 or probe_id in by_id):
             return None
         by_id[probe_id] = item
     return [by_id[target.probe_id]] if target.probe_id in by_id else []
-
-
-def _registry_time(text):
-    _require(type(text) is str and len(text) <= 40)
-    stamp = datetime.fromisoformat(text)
-    _require(stamp.utcoffset() is not None)
-    return stamp
 
 
 async def publish(reports, call_tool):
@@ -257,13 +283,9 @@ async def publish(reports, call_tool):
         if matches:
             current = matches[0]
             try:
-                stamp = _registry_time(current.get('observed_at'))
-                valid = _registry_time(current.get('valid_until'))
+                stamp = _registry_time(current['observed_at'])
                 incoming = _registry_time(expected['observed_at'])
-            except ValueError:
-                continue
-            if (valid <= stamp or current.get('state') not in ('ok', 'failed', 'unknown', 'stale')
-                    or type(current.get('source_label')) is not str):
+            except (ValueError, OverflowError):
                 continue
             if stamp >= incoming:
                 if stamp == incoming and all(current.get(k) == v for k, v in expected.items()):
