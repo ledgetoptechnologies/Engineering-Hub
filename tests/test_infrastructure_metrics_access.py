@@ -153,6 +153,6 @@ async def test_http_and_registered_mcp_tool_return_same_envelope(setup):
     context = SimpleNamespace(request_context=SimpleNamespace(request=request([('Authorization', 'Bearer synthetic-codex')])))
     payload = await tool.fn(context)
     assert payload['source'] == response.json()['source'] and payload['devices'] == response.json()['devices']
-    assert payload['schema_version'] == response.json()['schema_version'] == 3
+    assert payload['schema_version'] == response.json()['schema_version'] == 4
     with pytest.raises(ToolError, match='forbidden'):
         await tool.fn(SimpleNamespace(request_context=SimpleNamespace(request=request([('Authorization', 'Bearer wrong')]))))

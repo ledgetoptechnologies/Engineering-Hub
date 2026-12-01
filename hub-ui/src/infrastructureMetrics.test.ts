@@ -1,4 +1,4 @@
-import { HISTORY_RANGES, diskAlert, formatHertz, formatRate, niceTop, parseHistory, quickStats, readHistory } from "./infrastructureMetrics";
+import { HISTORY_RANGES, diskAlert, upkeepAlerts, formatHertz, formatRate, niceTop, parseHistory, quickStats, readHistory } from "./infrastructureMetrics";
 import { describe, expect, it, vi } from "vitest";
 import fixture from "./fixtures/infrastructure-metrics-v1.json";
 import discovered from "./fixtures/infrastructure-metrics-v2.json";
@@ -181,6 +181,21 @@ describe("network rates and history", () => {
     const stale = quickStats(groupMachines(parseMetrics(metrics([row({ state: "stale" })])).targets)[0]);
     expect(diskAlert(stale)).toBe("Disk 90% full on /data (last reading)");
     expect(diskAlert({ ...stats, disk: null, diskRatio: null })).toBeNull();
+  });
+  it("reads schema 4 upkeep alerts as a sorted known set, and nothing before schema 4", () => {
+    const v4 = (alerts: unknown) => metrics([row({ upkeep_alerts: alerts })], 4);
+    expect(parseMetrics(v4(["engine_update", "os_reboot"])).targets[0].upkeep_alerts).toEqual(["engine_update", "os_reboot"]);
+    expect(parseMetrics(metrics([row()])).targets[0].upkeep_alerts).toEqual([]);
+    expect(() => parseMetrics(metrics([row()], 4))).toThrow();
+    expect(() => parseMetrics(metrics([row({ upkeep_alerts: [] })]))).toThrow();
+    for (const bad of [["other"], ["os_reboot", "engine_update"], ["gpu", "gpu"], "gpu", ["engine_update", "gpu", "os_reboot", "x"]])
+      expect(() => parseMetrics(v4(bad))).toThrow();
+  });
+  it("names each upkeep step that needs a person on the machine", () => {
+    const group = (alerts: string[]) => groupMachines(parseMetrics(metrics([row({ upkeep_alerts: alerts })], 4)).targets)[0];
+    expect(upkeepAlerts(group(["gpu", "os_reboot"]))).toEqual(["GPU check failed", "OS reboot needs a person"]);
+    expect(upkeepAlerts(group(["engine_update"]))).toEqual(["Engine update failed"]);
+    expect(upkeepAlerts(group([]))).toEqual([]);
   });
   it("keeps gaps in history and rejects anything outside the contract", () => {
     expect(parseHistory(history()).series[0].points[1]).toEqual([130, null]);

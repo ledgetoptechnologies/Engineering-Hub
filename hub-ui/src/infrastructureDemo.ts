@@ -41,7 +41,7 @@ export function demoMachineMetrics(now = new Date()): MachineMetrics {
     host_label: null, association: "matched", device_id: null, probe_id: null, job: "node", exporter: "node", labels: {}, up: true,
     last_scrape: new Date(now.getTime() - 10_000).toISOString(), state: "fresh", cpu_busy_ratio: null, mem_total_bytes: null,
     mem_available_bytes: null, uptime_seconds: 864_000, disks: [], gpus: [], top_processes: [],
-    net_rx_bytes_per_second: null, net_tx_bytes_per_second: null, ...over });
+    net_rx_bytes_per_second: null, net_tx_bytes_per_second: null, upkeep_alerts: [], ...over });
   return { generated_at: now.toISOString(), source: { status: "ok", truncated: false, omitted_count: 0, warnings: [] }, targets: [
     machine({ host_key: demoKey("a"), host_label: "storage", device_id: "storage-server", instance: "192.0.2.10:9100", cpu_busy_ratio: 0.18,
       mem_total_bytes: 64 * GB, mem_available_bytes: 41 * GB, net_rx_bytes_per_second: 42_000_000, net_tx_bytes_per_second: 7_500_000,

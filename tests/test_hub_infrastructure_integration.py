@@ -208,7 +208,7 @@ def test_composed_metrics_use_owner_session_and_authenticated_internal_agents(tm
         response = client.get(BASE + '/metrics')
         assert response.status_code == 200, response.text
         result = response.json()
-        assert result['schema_version'] == 3
+        assert result['schema_version'] == 4
         assert result['source'] == {'status': 'ok', 'truncated': False, 'omitted_count': 0, 'warnings': []}
         target = result['devices'][0]
         assert target['cpu_busy_ratio'] == 0.25 and target['mem_total_bytes'] == 1024
@@ -495,7 +495,7 @@ async def test_cloudflare_inventory_owner_override_through_signed_gateways(tmp_p
             assert saved.status_code == 200, saved.text
             metrics = await owner.get('/api/hub/v1/infrastructure/metrics')
             assert metrics.status_code == 200, metrics.text
-            assert metrics.json()['schema_version'] == 3
+            assert metrics.json()['schema_version'] == 4
             assert metrics.json()['source']['status'] == 'ok'
             assert metrics.json()['devices'][0]['device_id'] == 'synthetic-pc'
             assert metrics.json()['devices'][0]['cpu_busy_ratio'] == 0.25
