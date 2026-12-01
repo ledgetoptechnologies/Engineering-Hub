@@ -456,9 +456,16 @@ async def test_real_mcp_post_sse_ends_on_revocation_or_expiry(tmp_path, monkeypa
         agent_allowed_hosts=('127.0.0.1',)), bus_app=embedded)
     ia, ib = credential(repo, 'A'), credential(repo, 'B')
     if ending == 'expiry':
-        monkeypatch.setattr('agent_message_bus.agent_sessions.SESSION_SECONDS', 2)
-    a = repo.exchange(ia)
-    monkeypatch.setattr('agent_message_bus.agent_sessions.SESSION_SECONDS', 900)
+        clock_now = repo.clock()
+        monkeypatch.setattr(repo, 'clock', lambda: clock_now)
+        # Give MCP setup time while keeping this session's deadline earlier
+        # than the sibling sessions issued with the normal TTL.
+        with monkeypatch.context() as issue:
+            issue.setattr('agent_message_bus.agent_sessions.SESSION_SECONDS', 60)
+            a = repo.exchange(ia)
+        deadline = repo.authenticate_session(a['token']).expires_at
+    else:
+        a = repo.exchange(ia)
     sibling, b = repo.exchange(ia), repo.exchange(ib)
     async with listening(app) as origin:
         async with httpx.AsyncClient(base_url=origin, timeout=httpx.Timeout(5, read=None)) as client:
@@ -468,6 +475,10 @@ async def test_real_mcp_post_sse_ends_on_revocation_or_expiry(tmp_path, monkeypa
             assert legacy_stream.status_code == 200
             legacy_consumer = asyncio.create_task(legacy_stream.aread())
             try:
+                if ending == 'expiry':
+                    # The real POST guard arms its timer when it opens. Keep
+                    # the session valid during setup and give the guard 2s.
+                    clock_now = deadline - 2
                 async with client.stream('POST', '/mcp', headers=headers(a['token'], sid), json={
                     'jsonrpc': '2.0', 'id': 10, 'method': 'tools/call',
                     'params': {'name': 'session_messages', 'arguments': {'after': 0, 'limit': 1}}}) as response:
@@ -478,6 +489,8 @@ async def test_real_mcp_post_sse_ends_on_revocation_or_expiry(tmp_path, monkeypa
                         repo.revoke_session(OWNER, a['session']['id'], 1)
                     elif ending == 'installation':
                         repo.revoke_installation(OWNER, a['installation']['id'], 2)
+                    elif ending == 'expiry':
+                        clock_now = deadline
                     try:
                         await asyncio.wait_for(consumed, 4)
                     finally:
