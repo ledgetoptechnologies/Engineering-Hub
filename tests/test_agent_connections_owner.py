@@ -1,4 +1,5 @@
 """Owner controls on the real unified Hub; only synthetic local credentials."""
+import base64
 import hashlib
 import json
 import os
@@ -87,6 +88,57 @@ def test_real_owner_pairing_cas_revoke_and_wire(owner_app):
         path = Path(destination)
         with path.open('x', encoding='utf-8') as output:
             output.write(json.dumps(wire, indent=2, sort_keys=True) + '\n')
+
+
+def test_owner_revokes_replaced_session_without_affecting_other_sessions(owner_app):
+    client, _, _, owner_headers = owner_app
+
+    def approve_device(name, installation_secret):
+        enrollment = client.post(AGENT + '/enrollments', json={
+            'family': 'codex', 'name': name, 'host_label': 'fixture',
+            'credential_sha256': hashlib.sha256(installation_secret.encode()).hexdigest(),
+        })
+        assert enrollment.status_code == 200
+        device = enrollment.json()
+        approval = client.post(f"{OWNER}/installations/{device['id']}/approve", headers=owner_headers,
+                               json={'expected_revision': device['revision']})
+        assert approval.status_code == 200
+        return device['id']
+
+    def issue_session(installation_secret, label):
+        response = client.post(AGENT + '/exchange', headers={'Authorization': 'Bearer ' + installation_secret},
+                               json={'label': label})
+        assert response.status_code == 200
+        issued = response.json()
+        return issued['session'], {'Authorization': 'Bearer ' + issued['token']}
+
+    device_secret = 'ehi_' + base64.urlsafe_b64encode(bytes(32)).decode().rstrip('=')
+    sibling_secret = 'ehi_' + base64.urlsafe_b64encode(bytes([1]) * 32).decode().rstrip('=')
+    device_id = approve_device('Synthetic processing PC', device_secret)
+    sibling_id = approve_device('Synthetic second PC', sibling_secret)
+    old, old_headers = issue_session(device_secret, 'Original session')
+    replacement, replacement_headers = issue_session(device_secret, 'Replacement session')
+    sibling, sibling_headers = issue_session(sibling_secret, 'Independent session')
+    assert old['id'] != replacement['id']
+
+    active = client.get(AGENT + '/identity', headers=old_headers)
+    assert active.status_code == 200
+    assert active.json()['session_id'] == old['id']
+    assert active.json()['installation_id'] == device_id
+
+    revoked = client.post(f"{OWNER}/sessions/{old['id']}/revoke", headers=owner_headers,
+                          json={'expected_revision': old['revision']})
+    assert revoked.status_code == 200
+    assert revoked.json()['state'] == 'revoked'
+    assert client.get(AGENT + '/identity', headers=old_headers).status_code == 401
+    for session, auth_headers, installation_id in (
+        (replacement, replacement_headers, device_id),
+        (sibling, sibling_headers, sibling_id),
+    ):
+        identity = client.get(AGENT + '/identity', headers=auth_headers)
+        assert identity.status_code == 200
+        assert identity.json()['session_id'] == session['id']
+        assert identity.json()['installation_id'] == installation_id
 
 
 def test_owner_endpoints_reject_agent_cookie_fallback_and_bad_csrf(owner_app):
