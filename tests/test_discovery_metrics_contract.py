@@ -1,4 +1,4 @@
-"""The actual discovery reader must satisfy the browser's schema-3 invariants."""
+"""The actual discovery reader must satisfy the browser's schema-4 invariants."""
 
 from datetime import datetime, timezone
 import json
@@ -24,7 +24,7 @@ WARNINGS = {'invalid_target', 'ambiguous_inventory', 'unknown_exporter',
 def assert_browser_contract(result):
     """Check cross-field constraints independently of the reader implementation."""
     assert set(result) == {'schema_version', 'generated_at', 'source', 'devices'}
-    assert result['schema_version'] == 3
+    assert result['schema_version'] == 4
     source, rows = result['source'], result['devices']
     assert set(source) == {'status', 'truncated', 'omitted_count', 'warnings'}
     assert source['status'] in {'ok', 'partial', 'unreachable', 'not_configured'}
@@ -57,6 +57,10 @@ def assert_browser_contract(result):
         for gpu in row['gpus']:
             if gpu['util_ratio'] is not None:
                 assert 0 <= gpu['util_ratio'] <= 1
+        assert row['upkeep_alerts'] == sorted(set(row['upkeep_alerts']))
+        assert set(row['upkeep_alerts']) <= {'engine_update', 'gpu', 'os_reboot'}
+        if row['exporter'] != 'node':
+            assert row['upkeep_alerts'] == []
 
 
 def target(job, instance, host):
@@ -97,6 +101,11 @@ async def test_reader_result_satisfies_browser_contract_with_partial_query():
             value = values.get((kind, key))
             samples = [] if value is None else [{'metric': {'job': value[0], 'instance': value[1], **value[3]},
                                                  'value': [NOW.timestamp(), value[2]]}]
+            if (kind, key) == ('node', 'upkeep'):
+                # Set, cleared, an unknown check, and a windows host that never reports one.
+                samples = [{'metric': {'job': 'node', 'instance': 'unknown:9100', 'check': check},
+                            'value': [NOW.timestamp(), flag]}
+                           for check, flag in (('os_reboot', '1'), ('engine_update', '1'), ('gpu', '0'), ('other', '1'))]
             payload = {'status': 'success', 'data': {'resultType': 'vector', 'result': samples}}
         return httpx.Response(200, headers={'content-type': 'application/json'},
                               stream=httpx.ByteStream(json.dumps(payload).encode()))
@@ -114,6 +123,8 @@ async def test_reader_result_satisfies_browser_contract_with_partial_query():
         assert rows['desk:9182']['exporter'] == 'windows' and rows['desk:9182']['disks']
         assert rows['desk:9400']['exporter'] == 'nvidia' and rows['desk:9400']['gpus']
         assert rows['unknown:9100']['association'] == 'unregistered'
+        assert rows['unknown:9100']['upkeep_alerts'] == ['engine_update', 'os_reboot']
+        assert rows['shared:9100']['upkeep_alerts'] == rows['desk:9182']['upkeep_alerts'] == []
         assert rows['unknown:9100']['host_label'] == '🛰' * 40
         assert rows['shared:9100']['association'] == 'ambiguous'
     finally:

@@ -1,4 +1,4 @@
-import { HISTORY_RANGES, formatRate, parseHistory, quickStats, readHistory } from "./infrastructureMetrics";
+import { HISTORY_RANGES, diskAlert, upkeepAlerts, formatHertz, formatRate, niceTop, parseHistory, quickStats, readHistory } from "./infrastructureMetrics";
 import { describe, expect, it, vi } from "vitest";
 import fixture from "./fixtures/infrastructure-metrics-v1.json";
 import discovered from "./fixtures/infrastructure-metrics-v2.json";
@@ -172,12 +172,56 @@ describe("network rates and history", () => {
     const stale = quickStats(groupMachines(parseMetrics(metrics([row({ state: "stale" })])).targets)[0]);
     expect(stale.reporting).toBe(false);
   });
+  it("alerts when the fullest disk is at or over 80%, not below", () => {
+    const stats = quickStats(groupMachines(parseMetrics(metrics([row()])).targets)[0]);
+    expect(diskAlert(stats)).toBe("Disk 90% full on /data");
+    expect(diskAlert({ ...stats, diskRatio: 0.8 })).toBe("Disk 80% full on /data");
+    expect(diskAlert({ ...stats, diskRatio: 0.796 })).toBe("Disk 80% full on /data");
+    expect(diskAlert({ ...stats, diskRatio: 0.79 })).toBeNull();
+    const stale = quickStats(groupMachines(parseMetrics(metrics([row({ state: "stale" })])).targets)[0]);
+    expect(diskAlert(stale)).toBe("Disk 90% full on /data (last reading)");
+    expect(diskAlert({ ...stats, disk: null, diskRatio: null })).toBeNull();
+  });
+  it("reads schema 4 upkeep alerts as a sorted known set, and nothing before schema 4", () => {
+    const v4 = (alerts: unknown) => metrics([row({ upkeep_alerts: alerts })], 4);
+    expect(parseMetrics(v4(["engine_update", "os_reboot"])).targets[0].upkeep_alerts).toEqual(["engine_update", "os_reboot"]);
+    expect(parseMetrics(metrics([row()])).targets[0].upkeep_alerts).toEqual([]);
+    expect(() => parseMetrics(metrics([row()], 4))).toThrow();
+    expect(() => parseMetrics(metrics([row({ upkeep_alerts: [] })]))).toThrow();
+    for (const bad of [["other"], ["os_reboot", "engine_update"], ["gpu", "gpu"], "gpu", ["engine_update", "gpu", "os_reboot", "x"]])
+      expect(() => parseMetrics(v4(bad))).toThrow();
+  });
+  it("names each upkeep step that needs a person on the machine", () => {
+    const group = (alerts: string[]) => groupMachines(parseMetrics(metrics([row({ upkeep_alerts: alerts })], 4)).targets)[0];
+    expect(upkeepAlerts(group(["gpu", "os_reboot"]))).toEqual(["GPU check failed", "OS reboot needs a person"]);
+    expect(upkeepAlerts(group(["engine_update"]))).toEqual(["Engine update failed"]);
+    expect(upkeepAlerts(group([]))).toEqual([]);
+  });
   it("keeps gaps in history and rejects anything outside the contract", () => {
     expect(parseHistory(history()).series[0].points[1]).toEqual([130, null]);
-    expect(() => parseHistory(history({ range: "30d" }))).toThrow();
+    expect(parseHistory(history({ range: "30d" })).range).toBe("30d");
+    expect(() => parseHistory(history({ range: "31d" }))).toThrow();
     expect(() => parseHistory(history({ extra: 1 }))).toThrow();
     expect(() => parseHistory(history({ series: [{ key: "cpu", label: null, unit: "ratio", points: [[100, 1.5]] }] }))).toThrow();
     expect(() => parseHistory(history({ series: [{ key: "gpu", label: null, unit: "ratio", points: [[100, 0.5]] }] }))).toThrow();
+  });
+  it("reads per-GPU DCGM history with its own units and checks each unit's bounds", () => {
+    const gpu = (key: string, unit: string, value: number) => ({ key, label: "1", unit, points: [[100, value]] });
+    const parsed = parseHistory(history({ series: [gpu("gpu_util", "ratio", 0.4), gpu("gpu_memory", "bytes", 1048576),
+      gpu("gpu_temperature", "celsius", 54), gpu("gpu_power", "watts", 31.5), gpu("gpu_clock", "hertz", 1.5e9)] }));
+    expect(parsed.series.map(item => [item.key, item.unit, item.label])).toEqual([["gpu_util", "ratio", "1"], ["gpu_memory", "bytes", "1"],
+      ["gpu_temperature", "celsius", "1"], ["gpu_power", "watts", "1"], ["gpu_clock", "hertz", "1"]]);
+    expect(() => parseHistory(history({ series: [gpu("gpu_util", "ratio", 40)] }))).toThrow();
+    expect(() => parseHistory(history({ series: [gpu("gpu_temperature", "celsius", -1)] }))).toThrow();
+  });
+  it("picks round axis tops in the unit's own base", () => {
+    expect(niceTop(0, 1000)).toBe(1);
+    expect(niceTop(73, 1000)).toBe(100);
+    expect(niceTop(231, 1000)).toBe(250);
+    expect(niceTop(1.6e9, 1000)).toBe(2e9);
+    expect(niceTop(3000, 1024)).toBe(4096);
+    expect(formatHertz(1.5e9)).toBe("1.50 GHz");
+    expect(formatHertz(210e6)).toBe("210 MHz");
   });
   it("asks for one fixed route and hides on refusal", async () => {
     const fetchImpl = vi.fn(async () => json(history()));
@@ -186,8 +230,12 @@ describe("network rates and history", () => {
     const refused = vi.fn(async () => new Response("{}", { status: 403 }));
     await expect(readHistory(hostKey, "1h", new AbortController().signal, refused as unknown as typeof fetch)).resolves.toBeNull();
   });
+  it.each([{ host_key: `host:${"b".repeat(64)}` }, { range: "6h" }])("rejects an envelope for another selection: %o", async (wrong) => {
+    const fetchImpl: typeof fetch = async () => json(history(wrong));
+    await expect(readHistory(hostKey, "1h", new AbortController().signal, fetchImpl)).rejects.toThrow("invalid_infrastructure_metrics");
+  });
   it("offers only the ranges the Hub serves, and formats a missing rate as not reported", () => {
-    expect(HISTORY_RANGES).toEqual(["1h", "6h", "24h", "7d"]);
+    expect(HISTORY_RANGES).toEqual(["1h", "6h", "24h", "7d", "30d"]);
     expect(formatRate(null)).toBe("not reported");
     expect(formatRate(2048)).toBe("2.0 KB/s");
   });
