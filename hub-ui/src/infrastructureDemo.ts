@@ -41,7 +41,7 @@ export function demoMachineMetrics(now = new Date()): MachineMetrics {
     host_label: null, association: "matched", device_id: null, probe_id: null, job: "node", exporter: "node", labels: {}, up: true,
     last_scrape: new Date(now.getTime() - 10_000).toISOString(), state: "fresh", cpu_busy_ratio: null, mem_total_bytes: null,
     mem_available_bytes: null, uptime_seconds: 864_000, disks: [], gpus: [], top_processes: [],
-    net_rx_bytes_per_second: null, net_tx_bytes_per_second: null, ...over });
+    net_rx_bytes_per_second: null, net_tx_bytes_per_second: null, upkeep_alerts: [], ...over });
   return { generated_at: now.toISOString(), source: { status: "ok", truncated: false, omitted_count: 0, warnings: [] }, targets: [
     machine({ host_key: demoKey("a"), host_label: "storage", device_id: "storage-server", instance: "192.0.2.10:9100", cpu_busy_ratio: 0.18,
       mem_total_bytes: 64 * GB, mem_available_bytes: 41 * GB, net_rx_bytes_per_second: 42_000_000, net_tx_bytes_per_second: 7_500_000,
@@ -49,6 +49,10 @@ export function demoMachineMetrics(now = new Date()): MachineMetrics {
     machine({ host_key: demoKey("b"), host_label: "build", device_id: "build-pc", instance: "198.51.100.20:9182", job: "windows", exporter: "windows",
       cpu_busy_ratio: 0.92, mem_total_bytes: 128 * GB, mem_available_bytes: 30 * GB, net_rx_bytes_per_second: 1_200_000, net_tx_bytes_per_second: 310_000,
       disks: [{ mount: "C:", size_bytes: 2_000 * GB, free_bytes: 900 * GB }] }),
+    machine({ host_key: demoKey("b"), host_label: "build", device_id: "build-pc", instance: "198.51.100.20:9400", job: "nvidia-gpu", exporter: "nvidia",
+      uptime_seconds: null, gpus: [
+        { index: 0, model: "Demo GPU 16 GB", util_ratio: 0.64, mem_used_bytes: 9 * GB, mem_total_bytes: 16 * GB, temperature_c: 66 },
+        { index: 1, model: "Demo GPU 12 GB", util_ratio: 0.08, mem_used_bytes: 1 * GB, mem_total_bytes: 12 * GB, temperature_c: 48 }] }),
     machine({ host_key: demoKey("c"), host_label: "lab-node", association: "unregistered", instance: "192.0.2.77:9100", cpu_busy_ratio: 0.04,
       mem_total_bytes: 16 * GB, mem_available_bytes: 12 * GB, net_rx_bytes_per_second: 9_000, net_tx_bytes_per_second: 4_000,
       disks: [{ mount: "/", size_bytes: 500 * GB, free_bytes: 410 * GB }] }),
@@ -56,8 +60,9 @@ export function demoMachineMetrics(now = new Date()): MachineMetrics {
 }
 
 export function demoMachineHistory(hostKey: string, range: HistoryRange, now = Date.now()): MachineHistoryData {
-  const [seconds, step] = { "1h": [3600, 30], "6h": [21600, 180], "24h": [86400, 720], "7d": [604800, 3600] }[range];
-  const end = Math.floor(now / 1000 / step) * step, seed = hostKey.charCodeAt(5);
+  const [seconds, step] = { "1h": [3600, 30], "6h": [21600, 180], "24h": [86400, 720], "7d": [604800, 3600], "30d": [2592000, 21600] }[range];
+  const anchor = Math.min(step, 3600);
+  const end = Math.floor(now / 1000 / anchor) * anchor, seed = hostKey.charCodeAt(5);
   const wave = (base: number, swing: number, phase: number, top: number) => Array.from({ length: seconds / step + 1 }, (_, index): [number, number | null] => {
     const moment = end - seconds + index * step;
     if (index > seconds / step * 0.62 && index < seconds / step * 0.66) return [moment, null];
@@ -70,6 +75,13 @@ export function demoMachineHistory(hostKey: string, range: HistoryRange, now = D
     line("disk", "/", "ratio", wave(0.25, 0.005, 2, 1)), line("disk", "/mnt/data", "ratio", wave(0.85, 0.01, 3, 1)),
     line("network_rx", null, "bytes_per_second", wave(30_000_000, 22_000_000, 4, 1e12)),
     line("network_tx", null, "bytes_per_second", wave(8_000_000, 6_000_000, 5, 1e12)),
+    ...(hostKey !== demoKey("b") ? [] : ["0", "1"].flatMap((gpu, index) => [
+      line("gpu_util", gpu, "ratio", wave(0.5 - index * 0.4, 0.3, 6 + index, 1)),
+      line("gpu_memory", gpu, "bytes", wave((9 - index * 8) * GB, GB, 7 + index, 16 * GB)),
+      line("gpu_temperature", gpu, "celsius", wave(62 - index * 14, 6, 8 + index, 95)),
+      line("gpu_power", gpu, "watts", wave(110 - index * 80, 30, 9 + index, 180)),
+      line("gpu_clock", gpu, "hertz", wave(1.8e9 - index * 1.2e9, 4e8, 10 + index, 3e9)),
+    ])),
   ] };
 }
 

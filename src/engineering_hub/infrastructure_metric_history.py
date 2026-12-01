@@ -1,6 +1,6 @@
 """Fixed-range history for one discovered machine, read on demand from Prometheus.
 
-The browser names only an opaque host key and one of four fixed ranges. The key
+The browser names only an opaque host key and a fixed range. The key
 is matched against Prometheus's own active targets, and the job and instance
 used in the queries come from that list, never from the request. Nothing is
 stored, scheduled or cached. Missing samples stay null so a gap reads as a gap.
@@ -14,7 +14,7 @@ from urllib.parse import urlencode
 import httpx
 
 from .infrastructure_discovery import normalize_targets
-from .infrastructure_metrics import (DEADLINE_SECONDS, MAX_DISKS, _NODE_FS, _Budget, _Exhausted,
+from .infrastructure_metrics import (DEADLINE_SECONDS, MAX_DISKS, MAX_GPUS, _NODE_FS, _Budget, _Exhausted,
                                      _iso, _number, _plain)
 from .infrastructure_prometheus import TARGET_PATH, _need
 from .repository import HubError
@@ -23,10 +23,12 @@ from .repository import HubError
 SCHEMA_VERSION = 1
 # Range name -> (seconds shown, seconds between points, rate window).
 RANGES = {'1h': (3600, 30, '5m'), '6h': (21600, 180, '5m'),
-          '24h': (86400, 720, '12m'), '7d': (604800, 3600, '1h')}
+          '24h': (86400, 720, '12m'), '7d': (604800, 3600, '1h'),
+          '30d': (2592000, 21600, '1h')}
 MAX_TARGETS_PER_HOST = 4
 MAX_RESULT_SERIES = 32
-_HOST_KEY = re.compile(r'(?:host|target):[0-9a-f]{64}')
+HOST_KEY_PATTERN = r'^(?:host|target):[0-9a-f]{64}$'
+_HOST_KEY = re.compile(HOST_KEY_PATTERN)
 _NODE_NIC = 'device!~"lo|veth.*|docker.*|br-.*|virbr.*|vnet.*|tap.*|cali.*|flannel.*|cni.*"'
 _WINDOWS_NIC = 'nic!~".*[Ll]oopback.*"'
 _WINDOWS_DISK = 'volume=~"[A-Z]:"'
@@ -47,6 +49,15 @@ def _label(value):
 def _series_queries(exporter, job, instance, window):
     """(key, unit, label name, PromQL) for one target; values come from Prometheus's target list."""
     target = f'job="{_label(job)}",instance="{_label(instance)}"'
+    if exporter == 'nvidia':
+        # DCGM reports percent, MiB and MHz; convert to the units the browser charts.
+        return (
+            ('gpu_util', 'ratio', 'gpu', f'max by (gpu) (DCGM_FI_DEV_GPU_UTIL{{{target}}}) / 100'),
+            ('gpu_memory', 'bytes', 'gpu', f'max by (gpu) (DCGM_FI_DEV_FB_USED{{{target}}}) * 1048576'),
+            ('gpu_temperature', 'celsius', 'gpu', f'max by (gpu) (DCGM_FI_DEV_GPU_TEMP{{{target}}})'),
+            ('gpu_power', 'watts', 'gpu', f'max by (gpu) (DCGM_FI_DEV_POWER_USAGE{{{target}}})'),
+            ('gpu_clock', 'hertz', 'gpu', f'max by (gpu) (DCGM_FI_DEV_SM_CLOCK{{{target}}}) * 1000000'),
+        )
     if exporter == 'node':
         return (
             ('cpu', 'ratio', None, f'1 - avg(rate(node_cpu_seconds_total{{{target},mode="idle"}}[{window}]))'),
@@ -100,6 +111,8 @@ def _clean(value, unit):
         return None
     if unit == 'ratio':
         return min(max(value, 0.0), 1.0) if -0.05 <= value <= 1.05 else None
+    if unit == 'celsius' and value > 150:
+        return None
     return value if 0 <= value < 2 ** 53 else None
 
 
@@ -119,7 +132,9 @@ async def read_history(reader, actor, host_key, span, targets_parser):
     if reader.origin is None:
         return _envelope(reader, host_key, span, 'not_configured')
     seconds, step, window = RANGES[span]
-    end = int(reader._clock().timestamp()) // step * step
+    # A coarse lookback still ends within the last hour, rather than up to six hours ago.
+    anchor = min(step, 3600)
+    end = int(reader._clock().timestamp()) // anchor * anchor
     start = end - seconds
     budget = _Budget()
     targets = None
@@ -149,7 +164,7 @@ async def read_history(reader, actor, host_key, span, targets_parser):
                     truncated = len(rows) > MAX_TARGETS_PER_HOST
                     plan = [(index, kind, query)
                             for index, row in enumerate(rows[:MAX_TARGETS_PER_HOST])
-                            for kind in ((row['exporter'],) if row['exporter'] in ('node', 'windows')
+                            for kind in ((row['exporter'],) if row['exporter'] in ('node', 'windows', 'nvidia')
                                          else ('node', 'windows') if row['exporter'] is None else ())
                             for query in _series_queries(kind, row['job'], row['instance'], window)]
                     planned = len(plan)
@@ -186,7 +201,8 @@ async def read_history(reader, actor, host_key, span, targets_parser):
             if (key, label) not in seen and any(value is not None for value in samples.values()):
                 rows.append((label, samples))
         # More disks than the cap: keep the fullest by latest reading, then list them by name.
-        kept = sorted(rows, key=lambda row: (-_latest(row[1]), row[0] or ''))[:MAX_DISKS]
+        cap = MAX_GPUS if key.startswith('gpu_') else MAX_DISKS
+        kept = sorted(rows, key=lambda row: (-_latest(row[1]), row[0] or ''))[:cap]
         for label, samples in sorted(kept, key=lambda row: row[0] or ''):
             seen.add((key, label))
             series.append({'key': key, 'label': label, 'unit': unit, 'points': _points(samples, unit, start, end, step)})
