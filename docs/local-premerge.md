@@ -37,5 +37,6 @@ the timeout and Ctrl+C paths with stand-in steps (about a minute). Logs stay und
 
 Not covered locally: GHCR push, the registry-digest re-test and the write-once
 `sha-<commit>` tag, which only the main `publish` job performs. A successful main
-push build is promoted to `latest` automatically by `hub-promote.yml`. Manual
-dispatch remains for rollback or re-promotion (see docs/hub-control-deployment.md).
+push build triggers `hub-promote.yml`, which automatically promotes a verified
+candidate if it is still the current main tip. Manual dispatch remains for
+rollback or re-promotion (see docs/hub-control-deployment.md).

@@ -180,9 +180,10 @@ jobs:
           print('Private registry gate passed')
           PY
       - name: Publish the write-once sha tag for the tested digest
-        # This build never moves `latest`. After a successful main push build, the
-        # separate hub-promote.yml workflow promotes it automatically. Manual dispatch
-        # remains for rollback or re-promotion. `sha-<commit>` is created once and never moved by
+        # This build never moves `latest`. A successful main push build triggers the
+        # separate hub-promote.yml, which automatically promotes a verified candidate
+        # if it is still the current main tip. Manual dispatch remains for rollback
+        # or re-promotion. `sha-<commit>` is created once and never moved by
         # this workflow (a test inventories every writer). The registry has no
         # write-once lock, so this check-then-create is not atomic against a package
         # admin writing the same tag concurrently.
