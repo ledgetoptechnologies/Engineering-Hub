@@ -18,6 +18,7 @@ import uuid
 from PIL import Image
 import pytest
 
+from agent_message_bus.audit import AuditLog
 from agent_message_bus.database import MessageRepository
 from agent_message_bus.files import FileRepository
 from agent_message_bus.knowledge import KnowledgeRepository, KnowledgeProjectArchived
@@ -67,6 +68,36 @@ def open_state(root):
     return hub, projects, bus, notes, files
 
 
+def assert_retained_note_and_file(notes, files, saved):
+    prior_note = saved['prior_note']
+    pinned_note = notes.get(prior_note.project, saved['pinned_note'].path)
+    assert pinned_note == saved['pinned_note']
+    assert pinned_note.version == 1
+    assert pinned_note.sha256 == hashlib.sha256(pinned_note.content.encode()).hexdigest()
+    snapshot = json.loads(pinned_note.content)
+    assert snapshot['note'] == {
+        'path': prior_note.path, 'version': prior_note.version,
+        'content': prior_note.content, 'sha256': hashlib.sha256(prior_note.content.encode()).hexdigest(),
+    }
+    assert notes.get(prior_note.project, prior_note.path).version == 2
+    reference = snapshot['file']
+    assert reference['version'] == 1
+    metadata, content = files.read_bytes(reference['path'], version=reference['version'])
+    assert metadata == saved['first_file']
+    assert content == b'First revision\n'
+    assert metadata.sha256 == reference['sha256'] == hashlib.sha256(content).hexdigest()
+
+
+def verified_audit_rows(root):
+    audit_path = root / 'agent-message-bus/audit.jsonl'
+    rows = [json.loads(line) for line in audit_path.read_text(encoding='utf-8').splitlines()]
+    assert len(rows) == 2
+    assert rows[0]['prev_hash'] == ''
+    assert rows[1]['prev_hash'] == rows[0]['hash']
+    assert AuditLog(audit_path).verify()
+    return rows
+
+
 def seed(root):
     hub, projects, bus, notes, files = open_state(root)
     project = projects.create_project('human:123', 'client-notes', 'Client notes', 'project-request')
@@ -89,10 +120,18 @@ def seed(root):
     stored_image = images.image(image_id=image_id, actor='human:123')
     answered = hub.answer_decision('human:123', decision['id'], attachment['entity_revision'],
                                    'Retain the complete state')
-    note = notes.put(project=project['id'], path='meeting.md', title='Meeting', content='Original note',
-                     author='codex', expected_version=0)
+    first_file = files.put_bytes('reports/result.txt', b'First revision\n', 'hermes', 0, 'text/plain')
+    prior_note = notes.put(project=project['id'], path='meeting.md', title='Meeting', content='Original note',
+                           author='codex', expected_version=0)
+    snapshot = {
+        'note': {'path': prior_note.path, 'version': prior_note.version,
+                 'content': prior_note.content, 'sha256': prior_note.sha256},
+        'file': {'path': first_file.path, 'version': first_file.version, 'sha256': first_file.sha256},
+    }
+    pinned_note = notes.put(project=project['id'], path='snapshots/meeting-v1.json', title='Meeting v1',
+                            content=json.dumps(snapshot, sort_keys=True), author='codex', expected_version=0)
     note = notes.put(project=project['id'], path='meeting.md', title='Meeting', content='Updated note',
-                     author='claude', expected_version=note.version)
+                     author='claude', expected_version=prior_note.version)
     archived = projects.archive_project('human:123', project['id'], project['revision'])
     reviewed = hub.create_task('human:123', 'engineering-hub', 'Review fixture only', 'review-request')
     reviewed = hub.claim_task('codex', reviewed['id'], reviewed['revision'])
@@ -112,14 +151,17 @@ def seed(root):
     pending = bus.insert(sender='claude', recipient='codex', message_type='info', body={'pending': True})
     claimed = bus.insert(sender='hermes', recipient='claude', message_type='info', body={'claimed': True})
     claimed = bus.claim(claimed.id, 'claude')
-    first_file = files.put_bytes('reports/result.txt', b'First revision\n', 'hermes', 0, 'text/plain')
     second_file = files.put_bytes('reports/result.txt', b'Second revision\n', 'claude', 1, 'text/plain')
     sqlite_named_file = files.put_bytes('reports/reference.sqlite3', b'Ordinary shared file, not a ledger',
                                         'codex', 0)
     session = SessionStore(hub.path, repository=hub, clock=lambda: 1000).create_session(123)
     # Synthetic non-secret sidecar state; actual secret provenance is out of scope.
     (root / 'settings.json').write_text(json.dumps({'schema_version': 1, 'fixture_only': True}))
-    (root / 'agent-message-bus/audit.jsonl').write_text('{"fixture":"retained-audit"}\n')
+    audit = AuditLog(root / 'agent-message-bus/audit.jsonl')
+    audit.append(operation='send', agent='hermes', message_id=message.id, recipient='codex')
+    assert audit.last_error is None
+    audit.append(operation='acknowledge', agent='codex', message_id=message.id, recipient='codex')
+    assert audit.last_error is None
     hub.close()
     return locals()
 
@@ -128,6 +170,12 @@ def test_complete_unenrolled_recovery_preserves_all_rows_files_and_repository_se
     source = tmp_path / 'source'
     source.mkdir()
     saved = seed(source)
+    assert_retained_note_and_file(saved['notes'], saved['files'], saved)
+    source_audit = verified_audit_rows(source)
+    assert [(row['operation'], row['agent'], row['message_id']) for row in source_audit] == [
+        ('send', 'hermes', saved['message'].id),
+        ('acknowledge', 'codex', saved['message'].id),
+    ]
     # All repositories scope connections per operation; no services/threads or
     # open fixture transactions remain. Checkpoint every ledger before freezing.
     for relative in DATABASES:
@@ -157,6 +205,10 @@ def test_complete_unenrolled_recovery_preserves_all_rows_files_and_repository_se
 
     hub, projects, bus, notes, files = open_state(restored)
     assert {p: logical_database(restored / p) for p in DATABASES} == expected_rows
+    assert_retained_note_and_file(notes, files, saved)
+    restored_audit = verified_audit_rows(restored)
+    assert restored_audit[-1]['hash'] == source_audit[-1]['hash']
+    assert restored_audit == source_audit
     assert projects.get_project('client-notes') == saved['archived']
     assert hub.get_task(saved['legacy']['id']) == saved['legacy']
     assert hub.get_task(saved['task']['id']) == saved['task']

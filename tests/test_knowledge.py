@@ -46,6 +46,34 @@ def test_put_get_versioning_provenance_hash_and_durability(tmp_path):
     assert reopened.get("agent-bus", "architecture/overview.md") == updated
 
 
+def test_pinned_file_revision_preserves_prior_note_across_update(tmp_path):
+    pytest.importorskip("fcntl", reason="Immutable FILE revisions require the POSIX file repository")
+    from agent_message_bus.files import FileRepository
+
+    db_path = tmp_path / "bus.sqlite3"
+    repo = KnowledgeRepository(db_path)
+    files = FileRepository(db_path, tmp_path / "files")
+    project = "engineering-hub"
+    path = "architecture/overview.md"
+    prior = repo.put(project=project, path=path, title="Architecture", content="Original note.\n",
+                     author="hermes", expected_version=0)
+
+    snapshot_path = "engineering-hub/evidence/architecture-overview-v1.md"
+    snapshot = files.put_bytes(snapshot_path, prior.content.encode("utf-8"), author="hermes",
+                               expected_version=0, content_type="text/markdown")
+    metadata, content = files.read_bytes(snapshot_path, version=snapshot.version)
+    assert metadata.sha256 == hashlib.sha256(content).hexdigest() == prior.sha256
+
+    revised = repo.put(project=project, path=path, title="Architecture", content="Updated note.\n",
+                       author="codex", expected_version=prior.version)
+
+    assert repo.get(project, path) == revised
+    assert revised.version == prior.version + 1
+    assert revised.sha256 != prior.sha256
+    assert files.read_bytes(snapshot_path, version=snapshot.version) == (metadata, content)
+    assert content == prior.content.encode("utf-8")
+
+
 def test_stale_or_missing_expected_version_never_overwrites(tmp_path):
     repo = KnowledgeRepository(tmp_path / "bus.sqlite3")
     original = repo.put(project="shared", path="facts.md", title="Facts", content="original",
