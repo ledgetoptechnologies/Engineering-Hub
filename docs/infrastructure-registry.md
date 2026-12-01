@@ -106,9 +106,12 @@ import; old manual status labels are not current observations.
 The [opt-in production observer](../deployment/k3s/README.md#production-observation)
 reuses `hub_infrastructure_probe_record` for configured application readiness
 and Longhorn volume robustness. It pairs the actual metric with a fresh scrape
-at the same timestamp; ordinary exporter reachability below is not application
-health. It is an external one-shot client, disabled by default, with no new
-Hub scheduler, grants, or production inventory imported from staging.
+at the same timestamp and checks instantaneous scrape presence without renewing
+the original timestamp. Ordinary exporter reachability below is not application
+health. Each invocation reads `hub_infrastructure_get` before recording;
+equal or newer observations and uncertain reads do not trigger replay. It is an
+external one-shot client, disabled by default, with no new Hub scheduler,
+grants, or production inventory imported from staging.
 
 An optional `prometheus` object in the same settings file adds an on-demand
 `hub_infrastructure_refresh` tool for agents with `probe_write` and `read`:

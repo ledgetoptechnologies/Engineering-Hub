@@ -75,6 +75,7 @@ class DeploymentTests(unittest.TestCase):
             'ports': [{'protocol': 'TCP', 'port': 8771}],
         }])
 
+    @unittest.skipUnless(find_spec('engineering_hub'), 'requires the packaged settings contract')
     def test_startup_guard_refuses_blank_lookalikes_and_a_second_writer(self):
         docs = deployment()
         self.assertTrue(docs, 'no deployment guard runs before unified Hub opens state')
@@ -93,7 +94,15 @@ class DeploymentTests(unittest.TestCase):
                 (bus / 'files').mkdir(parents=True)
                 (bus / 'audit.jsonl').touch()
                 (root / '.eh-restore-approved').write_text('engineering-hub-k3s-v1\n')
-                settings.write_text('{}')
+                ordinary = {
+                    'schema_version': 1, 'base_url': 'https://hub.example.test',
+                    'cloudflare_access': {
+                        'issuer': 'https://fixture.cloudflareaccess.com', 'audience': 'a' * 64,
+                        'allowed_emails': ['operator@example.test'],
+                    },
+                    'agent_allowed_hosts': ['192.0.2.81:8770'], 'agent_allowed_ips': ['192.0.2.20'],
+                }
+                settings.write_text(json.dumps(ordinary))
                 for db_file in (root / 'hub.sqlite3', bus / 'messages.sqlite3'):
                     with closing(sqlite3.connect(db_file)) as db:
                         db.execute('CREATE TABLE unrelated (id)')
@@ -105,6 +114,21 @@ class DeploymentTests(unittest.TestCase):
                     with closing(sqlite3.connect(db_file)) as db:
                         for table in tables:
                             db.execute(f'CREATE TABLE {table} (id)')
+                for invalid in ({}, ordinary | {'agent_allowed_ips': ['not-an-ip']}, ordinary | {
+                    'schema_version': 2, 'storage': {'layout': 'protected-ledger-v1'},
+                }):
+                    with self.subTest(settings=invalid):
+                        settings.write_text(json.dumps(invalid))
+                        namespace = {}
+                        try:
+                            with self.assertRaisesRegex(SystemExit, 'Hub startup refused'):
+                                exec(guard, namespace)
+                            handoff.assert_not_called()
+                        finally:
+                            if handoff.called:
+                                os.close(namespace['lock_fd'])
+                                handoff.reset_mock()
+                settings.write_text(json.dumps(ordinary))
                 namespace = {}
                 try:
                     exec(guard, namespace)
@@ -121,6 +145,7 @@ class DeploymentTests(unittest.TestCase):
 NOW = datetime(2026, 10, 20, 12, tzinfo=timezone.utc)
 STAMP = NOW.timestamp() - 30
 UP_QUERY = 'up{eh_environment="production"}[5m]'
+PRESENCE_QUERY = 'up{eh_environment="production"}'
 WORKLOAD_QUERY = 'probe_success{eh_environment="production"}[5m]'
 VOLUME_QUERY = 'longhorn_volume_robustness{eh_environment="production"}[5m]'
 
@@ -131,13 +156,18 @@ def sample(job, instance, value, stamp=STAMP, **labels):
 
 
 def prometheus_fixture():
-    return {
+    fixtures = {
         UP_QUERY: [sample('production-readiness', 'ledge-top-ops', 1),
                    sample('production-readiness', 'other-service', 1), sample('longhorn', 'manager-a', 1)],
         WORKLOAD_QUERY: [sample('production-readiness', 'ledge-top-ops', 1),
                          sample('production-readiness', 'other-service', 0)],
         VOLUME_QUERY: [sample('longhorn', 'manager-a', 2, volume='restored-hub-state')],
     }
+    fixtures[PRESENCE_QUERY] = [
+        {'metric': dict(row['metric']), 'value': [NOW.timestamp(), row['values'][0][1]]}
+        for row in fixtures[UP_QUERY]
+    ]
+    return fixtures
 
 
 class ObservationTests(unittest.IsolatedAsyncioTestCase):
@@ -153,17 +183,15 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(config.enabled)
         fixtures = prometheus_fixture()
         change(fixtures)
-        queries = []
 
         async def fetch(query):
-            queries.append(query)
             if fixtures[query] is None:
                 raise OSError('synthetic Prometheus outage')
-            return json.dumps({'status': 'success', 'data': {'resultType': 'matrix',
+            shape = 'vector' if query == PRESENCE_QUERY else 'matrix'
+            return json.dumps({'status': 'success', 'data': {'resultType': shape,
                                'result': fixtures[query]}}).encode()
 
         reports = await observer.collect(config.targets, fetch, NOW)
-        self.assertCountEqual(queries, (UP_QUERY, WORKLOAD_QUERY, VOLUME_QUERY))
         return observer, {r.target.device_id: r for r in reports}
 
     async def test_application_assertion_and_volume_robustness_reach_existing_mcp_tool(self):
@@ -180,20 +208,59 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
 
         async def call_tool(name, arguments):
             calls.append((name, arguments))
+            if name == 'hub_infrastructure_get':
+                older = [{
+                    'probe_id': 'app-readiness', 'source_label': 'Production application readiness',
+                    'state': 'stale', 'observed_at': '2026-10-20T11:50:00+00:00',
+                    'valid_until': '2026-10-20T11:52:00+00:00',
+                }] if arguments['device_id'] == 'ledge-top-ops' else []
+                return SimpleNamespace(isError=False, structuredContent={
+                    'device': {'id': arguments['device_id'], 'retired': False, 'observations': older},
+                })
             observation = dict(arguments['payload'])
             observation['state'] = {'healthy': 'ok', 'unhealthy': 'failed', 'unknown': 'unknown'}[
                 observation.pop('status')]
             return SimpleNamespace(isError=False, structuredContent={
-                'device': {'id': arguments['device_id'], 'observations': [observation]},
+                'device': {'id': arguments['device_id'], 'retired': False, 'observations': [observation]},
             })
 
         self.assertEqual(await observer.publish(reports.values(), call_tool), set(reports))
-        self.assertCountEqual(calls, [('hub_infrastructure_probe_record',
-                                      {'device_id': key, 'payload': r.probe}) for key, r in reports.items()])
+        self.assertEqual(calls, [call for key, r in reports.items() for call in (
+            ('hub_infrastructure_get', {'device_id': key}),
+            ('hub_infrastructure_probe_record', {'device_id': key, 'payload': r.probe}),
+        )])
+
+    async def test_newer_or_uncertain_registry_read_never_allows_a_write(self):
+        observer, reports = await self.exercise()
+        report = reports['ledge-top-ops']
+        assert report.probe is not None
+        observation = {k: v for k, v in report.probe.items() if k != 'status'} | {'state': 'ok'}
+        device = {'id': 'ledge-top-ops', 'retired': False}
+        for read in (
+            None,
+            device | {'id': 'wrong-device', 'observations': []},
+            device | {'retired': True, 'observations': []},
+            device | {'observations': [None]},
+            device | {'observations': [observation, observation]},
+            device | {'observations': [observation | {'observed_at': None}]},
+            device | {'observations': [observation | {'observed_at': '2026-10-20T11:59:31+00:00'}]},
+            device | {'observations': [observation | {'state': 'failed'}]},
+            device | {'observations': [observation | {'observed_at': '2026-10-20T06:59:30-05:00'}]},
+        ):
+            with self.subTest(read=read):
+                calls = []
+
+                async def call_tool(name, arguments):
+                    calls.append((name, arguments))
+                    return SimpleNamespace(isError=read is None, structuredContent={'device': read})
+
+                self.assertEqual(await observer.publish([report], call_tool), set())
+                self.assertEqual(calls, [('hub_infrastructure_get', {'device_id': 'ledge-top-ops'})])
 
     async def test_missing_stale_failed_and_ambiguous_samples_never_certify_health(self):
         def change(fixtures):
             fixtures[UP_QUERY][0]['values'] = [[STAMP, '0']]
+            fixtures[PRESENCE_QUERY][0]['value'][1] = '0'
             fixtures[UP_QUERY][1]['values'] = [[NOW.timestamp() - 121, '1']]
             fixtures[VOLUME_QUERY].clear()
 
@@ -215,9 +282,34 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(reports['longhorn-hub-state'].probe)
         self.assertEqual(reports['longhorn-hub-state'].reason, 'source_unavailable')
 
+    async def test_removed_target_with_recent_good_history_is_not_observed(self):
+        _, reports = await self.exercise(lambda fixtures: fixtures[PRESENCE_QUERY].pop(0))
+        self.assertIsNone(reports['ledge-top-ops'].probe)
+        self.assertEqual(reports['ledge-top-ops'].reason, 'scrape_unobserved')
+        self.assertEqual(reports['other-service'].probe, {
+            'probe_id': 'app-readiness', 'source_label': 'Production application readiness',
+            'status': 'unhealthy', 'observed_at': '2026-10-20T11:59:30+00:00',
+            'valid_until': '2026-10-20T12:01:30+00:00',
+        })
+
+    async def test_unavailable_or_ambiguous_instant_presence_fails_closed(self):
+        _, reports = await self.exercise(lambda fixtures: fixtures.update({PRESENCE_QUERY: None}))
+        self.assertTrue(all(r.probe is None and r.reason == 'source_unavailable' for r in reports.values()))
+        _, reports = await self.exercise(lambda fixtures: fixtures[PRESENCE_QUERY].append(
+            fixtures[PRESENCE_QUERY][0]))
+        self.assertIsNone(reports['ledge-top-ops'].probe)
+
     @unittest.skipUnless(find_spec('mcp') and find_spec('engineering_hub'),
                          'requires the project locked runtime; no installation via system Python')
     async def test_real_unified_mcp_records_production_fixture_through_private_listener(self):
+        await self.exercise_real_mcp()
+
+    @unittest.skipUnless(find_spec('mcp') and find_spec('engineering_hub'),
+                         'requires the project locked runtime; no installation via system Python')
+    async def test_real_unified_mcp_reconciles_a_commit_after_response_loss(self):
+        await self.exercise_real_mcp(lose_response=True)
+
+    async def exercise_real_mcp(self, *, lose_response=False):
         import httpx
         from agent_message_bus.auth import AuthSettings
         from agent_message_bus.database import MessageRepository
@@ -231,16 +323,45 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
         fixture = prometheus_fixture()
         real_client = httpx.AsyncClient
         requests = []
+        tools = []
+        dropped = False
+        evaluation_time = datetime.now(timezone.utc)
+
+        class FixedClock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return evaluation_time.astimezone(tz)
+
+        class HubTransport(httpx.ASGITransport):
+            async def handle_async_request(self, request):
+                nonlocal dropped
+                body = json.loads(request.content) if request.method == 'POST' else {}
+                response = await super().handle_async_request(request)
+                if body.get('method') == 'tools/call':
+                    name = body['params']['name']
+                    device = body['params']['arguments']['device_id']
+                    tools.append((name, device))
+                    if lose_response and not dropped and name == 'hub_infrastructure_probe_record':
+                        await response.aclose()
+                        dropped = True
+                        raise httpx.ReadError('synthetic loss after commit', request=request)
+                return response
 
         def prometheus(request):
             requests.append(request)
             self.assertNotIn('Authorization', request.headers)
             self.assertEqual(request.url.path, '/api/v1/query')
-            series = fixture[request.url.params['query']]
-            stamp = float(request.url.params['time']) - 30
+            query = request.url.params['query']
+            series = fixture[query]
+            evaluation = float(request.url.params['time'])
+            if query == PRESENCE_QUERY:
+                shape = 'vector'
+                rows = [dict(row, value=[evaluation, row['value'][1]]) for row in series]
+            else:
+                shape = 'matrix'
+                rows = [dict(row, values=[[evaluation - 30, row['values'][0][1]]]) for row in series]
             raw = json.dumps({'status': 'success', 'data': {
-                'resultType': 'matrix', 'result': [dict(row, values=[[stamp, row['values'][0][1]]])
-                                                  for row in series],
+                'resultType': shape, 'result': rows,
             }}).encode()
             return httpx.Response(200, stream=httpx.ByteStream(raw))
 
@@ -280,14 +401,28 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
                     transport = httpx.MockTransport(prometheus)
                 else:
                     self.assertEqual(options['headers'], {'Authorization': 'Bearer ' + token})
-                    transport = httpx.ASGITransport(app=pair.agents, client=(source_ip, 12345))
+                    transport = HubTransport(app=pair.agents, client=(source_ip, 12345))
                 return real_client(transport=transport, **options)
 
             async with pair.lifespan():
                 stdout = io.StringIO()
-                with patch('httpx.AsyncClient', side_effect=client), redirect_stdout(stdout):
+                with (patch('httpx.AsyncClient', side_effect=client),
+                      patch.object(observer, 'datetime', FixedClock), redirect_stdout(stdout)):
+                    if lose_response:
+                        with self.assertRaises(ExceptionGroup) as failure:
+                            await observer.observe(config, token, read_only=False)
+                        self.assertIsNotNone(failure.exception.subgroup(httpx.ReadError))
+                        self.assertTrue(dropped)
+                        self.assertEqual(service.get_device('hermes', 'ledge-top-ops')['device'][
+                            'observations'][0]['state'], 'ok')
+                        requests.clear()
+                        stdout.truncate(0)
+                        stdout.seek(0)
                     status = await observer.observe(config, token, read_only=False)
-                self.assertEqual(len(requests), 3)
+                self.assertEqual(tools.count(('hub_infrastructure_probe_record', 'ledge-top-ops')), 1)
+                self.assertCountEqual([request.url.params['query'] for request in requests],
+                                      (UP_QUERY, WORKLOAD_QUERY, VOLUME_QUERY, PRESENCE_QUERY))
+                self.assertEqual(len({request.url.params['time'] for request in requests}), 1)
                 self.assertEqual({t.device_id: service.get_device('hermes', t.device_id)['device'][
                     'observations'][0]['state'] for t in config.targets}, {
                     'ledge-top-ops': 'ok', 'other-service': 'failed', 'longhorn-hub-state': 'failed',

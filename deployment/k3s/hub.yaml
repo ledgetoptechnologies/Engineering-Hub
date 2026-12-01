@@ -57,6 +57,7 @@ spec:
               import fcntl, os, sqlite3, stat, sys
               from contextlib import closing
               from pathlib import Path
+              from engineering_hub.deployment_config import load_deployment_config
 
               def expect(path, predicate):
                   info = path.lstat()
@@ -84,6 +85,13 @@ spec:
                   for path in (config, bus / 'audit.jsonl'):
                       expect(path, stat.S_ISREG)
                   hub_db, bus_db = root / 'hub.sqlite3', bus / 'messages.sqlite3'
+                  settings = load_deployment_config(config)
+                  if (settings.protected_ledger or settings.state_root != root or
+                          settings.hub_database != hub_db or settings.bus_paths != {
+                              'AGENT_BUS_DB': bus_db, 'AGENT_BUS_AUDIT': bus / 'audit.jsonl',
+                              'AGENT_BUS_FILE_ROOT': bus / 'files',
+                          }):
+                      raise ValueError('unrecognized state layout')
                   for path, tables in ((hub_db, {'hub_entities', 'hub_outbox'}), (bus_db, {'messages'})):
                       if expect(path, stat.S_ISREG).st_nlink != 1:
                           raise ValueError('unexpected database link')

@@ -21,8 +21,9 @@ VOLUME_STATES: dict[float, str] = {0: 'unknown', 1: 'healthy', 2: 'unhealthy', 3
 REGISTRY_STATES = {'healthy': 'ok', 'unhealthy': 'failed', 'unknown': 'unknown'}
 FRESH_SECONDS = 120
 MAX_REPLY = 2**20
-QUERY_SUFFIX = '{eh_environment="production"}[5m]'
+SELECTOR = '{eh_environment="production"}'
 PROBE_TOOL = 'hub_infrastructure_probe_record'
+GET_TOOL = 'hub_infrastructure_get'
 
 
 @dataclass(frozen=True)
@@ -107,27 +108,29 @@ def load_config(path):
     return Config(obj['enabled'], _origin(obj['prometheus']), _origin(obj['hub']), tuple(targets))
 
 
-def _matrix(raw):
+def _series(raw, kind):
     _require(type(raw) is bytes and len(raw) <= MAX_REPLY)
     obj = _json(raw)
     _require(type(obj) is dict and obj.get('status') == 'success' and not obj.get('warnings'))
     data: Any = obj.get('data')
-    _require(type(data) is dict and data.get('resultType') == 'matrix')
+    _require(type(data) is dict and data.get('resultType') == kind)
     rows = data.get('result')
     _require(type(rows) is list and len(rows) <= 2048 and all(
         type(r) is dict and type(r.get('metric')) is dict for r in rows))
     return rows
 
 
-def _latest(rows, target, *, volume=None):
+def _latest(rows, target, *, volume=None, instant=False):
     labels = {'eh_environment': 'production', 'job': target.job, 'instance': target.instance}
     if volume is not None:
         labels['volume'] = volume
     matches = [r for r in rows if all(r['metric'].get(k) == v for k, v in labels.items())]
     if len(matches) != 1:
         return None
-    values = matches[0].get('values')
-    if not isinstance(values, list) or not 1 <= len(values) <= 512 or matches[0].get('histograms'):
+    row = matches[0]
+    values = [row.get('value')] if instant else row.get('values')
+    if (not isinstance(values, list) or not 1 <= len(values) <= 512
+            or row.get('histogram') or row.get('histograms')):
         return None
     previous = 0.0
     for pair in values:
@@ -143,9 +146,9 @@ def _latest(rows, target, *, volume=None):
     return (stamp, value) if math.isfinite(value) else None
 
 
-def _report(target, sources, now):
+def _report(target, sources, presence, now):
     metric = METRICS[target.kind]
-    if sources[UP] is None:
+    if sources[UP] is None or presence is None:
         return Report(target, 'source_unavailable')
     up = _latest(sources[UP], target)
     if up is None or up[0] > now.timestamp():
@@ -153,6 +156,9 @@ def _report(target, sources, now):
     stamp, reachability = up
     if stamp <= now.timestamp() - FRESH_SECONDS:
         return Report(target, 'stale')
+    current = _latest(presence, target, instant=True)
+    if current is None or current[1] != reachability:
+        return Report(target, 'scrape_unobserved')
     if reachability != 1:
         status, reason = 'unknown', 'scrape_failed'
     elif sources[metric] is None:
@@ -177,10 +183,16 @@ async def collect(targets, fetch, now):
     sources = {}
     for metric in dict.fromkeys([UP, *(METRICS[t.kind] for t in targets)]):
         try:
-            sources[metric] = _matrix(await fetch(metric + QUERY_SUFFIX))
+            sources[metric] = _series(await fetch(metric + SELECTOR + '[5m]'), 'matrix')
         except (OSError, ValueError, RecursionError):
             sources[metric] = None
-    return [_report(target, sources, now) for target in targets]
+    # Range selectors omit stale markers. The instant selector is only a
+    # presence gate; its evaluation timestamp must not become source time.
+    try:
+        presence = _series(await fetch(UP + SELECTOR), 'vector')
+    except (OSError, ValueError, RecursionError):
+        presence = None
+    return [_report(target, sources, presence, now) for target in targets]
 
 
 def _tool_document(response):
@@ -202,30 +214,66 @@ def _tool_document(response):
     return document if type(document) is dict else None
 
 
+def _probe_matches(response, target):
+    document = _tool_document(response)
+    device = document.get('device') if document is not None else None
+    if (type(device) is not dict or device.get('id') != target.device_id
+            or device.get('retired') is not False):
+        return None
+    observations = device.get('observations')
+    if type(observations) is not list:
+        return None
+    by_id = {}
+    for item in observations:
+        probe_id = item.get('probe_id') if type(item) is dict else None
+        if (not isinstance(probe_id, str) or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,63}', probe_id)
+                or probe_id in by_id):
+            return None
+        by_id[probe_id] = item
+    return [by_id[target.probe_id]] if target.probe_id in by_id else []
+
+
+def _registry_time(text):
+    _require(type(text) is str and len(text) <= 40)
+    stamp = datetime.fromisoformat(text)
+    _require(stamp.utcoffset() is not None)
+    return stamp
+
+
 async def publish(reports, call_tool):
     accepted = set()
     for report in reports:
         if report.probe is None:
             continue
-        device_id = report.target.device_id
-        response = await call_tool(PROBE_TOOL, {'device_id': device_id, 'payload': report.probe})
-        document = _tool_document(response)
-        if document is None:
-            continue
-        # The tool returns get_device(), not the raw write DTO. Confirm the
-        # projected observation on the intended device, not just HTTP success.
-        device = document.get('device')
-        if type(device) is not dict or device.get('id') != device_id:
-            continue
-        observations = device.get('observations')
-        if type(observations) is not list:
-            continue
+        target = report.target
+        identity = {'device_id': target.device_id}
         expected = {k: v for k, v in report.probe.items() if k != 'status'}
         expected['state'] = REGISTRY_STATES[report.probe['status']]
-        matches = [item for item in observations if type(item) is dict
-                   and item.get('probe_id') == report.target.probe_id]
-        if len(matches) == 1 and all(matches[0].get(k) == v for k, v in expected.items()):
-            accepted.add(device_id)
+        # Every invocation can follow a lost response. No write until the
+        # registry proves the current probe absent or strictly older.
+        matches = _probe_matches(await call_tool(GET_TOOL, identity), target)
+        if matches is None:
+            continue
+        if matches:
+            current = matches[0]
+            try:
+                stamp = _registry_time(current.get('observed_at'))
+                valid = _registry_time(current.get('valid_until'))
+                incoming = _registry_time(expected['observed_at'])
+            except ValueError:
+                continue
+            if (valid <= stamp or current.get('state') not in ('ok', 'failed', 'unknown', 'stale')
+                    or type(current.get('source_label')) is not str):
+                continue
+            if stamp >= incoming:
+                if stamp == incoming and all(current.get(k) == v for k, v in expected.items()):
+                    accepted.add(target.device_id)
+                continue
+        # Both tools return get_device(), not the raw write DTO.
+        response = await call_tool(PROBE_TOOL, identity | {'payload': report.probe})
+        matches = _probe_matches(response, target)
+        if matches and all(matches[0].get(k) == v for k, v in expected.items()):
+            accepted.add(target.device_id)
     return accepted
 
 
