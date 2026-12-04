@@ -18,6 +18,8 @@ from engineering_hub.auth import AuthConfig
 
 
 ROLLBACK = '60263aafaec66d0688f6c14431874e36e4884b3a'
+# The main commit this feature merged onto; required wherever full history is present.
+PREDECESSOR = '76ced22635b4e7303d0ee2be71934c23cfd597a1'
 BASE = '/api/hub/v1'
 ORIGIN = 'https://rollback-fixture.invalid'
 BEARER = {'Authorization': 'Bearer rollback-codex'}
@@ -127,17 +129,22 @@ def _run_phase(phase, directory):
     evidence_path.write_text(json.dumps(evidence))
 
 
-def test_priority_writes_survive_real_rollback_and_reupgrade(tmp_path):
+@pytest.mark.parametrize('rollback_commit', [ROLLBACK, PREDECESSOR])
+def test_priority_writes_survive_real_rollback_and_reupgrade(tmp_path, rollback_commit):
     root = Path(__file__).resolve().parents[1]
     feature_src = root / 'src'
     try:
-        present = subprocess.run(['git', 'cat-file', '-e', ROLLBACK + '^{commit}'], cwd=root,
+        shallow = subprocess.run(['git', 'rev-parse', '--is-shallow-repository'], cwd=root,
+                                 capture_output=True, text=True, timeout=10)
+        present = subprocess.run(['git', 'cat-file', '-e', rollback_commit + '^{commit}'], cwd=root,
                                  capture_output=True, timeout=10)
     except FileNotFoundError:
         return pytest.skip('Git is required for the exact rollback-source fixture')
     if present.returncode != 0:
-        pytest.skip(f'Exact rollback commit {ROLLBACK} is not in the local object store')
-    archive = subprocess.run(['git', 'archive', ROLLBACK, 'src'], cwd=root, capture_output=True,
+        if rollback_commit == PREDECESSOR and shallow.returncode == 0 and shallow.stdout.strip() == 'false':
+            pytest.fail(f'Predecessor {PREDECESSOR} must be present in a full clone')
+        pytest.skip(f'Exact rollback commit {rollback_commit} is not in the local object store')
+    archive = subprocess.run(['git', 'archive', rollback_commit, 'src'], cwd=root, capture_output=True,
                              check=True, timeout=10).stdout
     rollback = tmp_path / 'rollback'
     rollback.mkdir(mode=0o700)
