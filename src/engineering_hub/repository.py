@@ -748,25 +748,30 @@ class HubRepository:
                 if task is not None and task.get('project') != project:
                     task = None
             episode = 0 if current is None else current['episode']
+            wait = None  # provenance of the wait this episode raised; only that wait is ever withdrawn
             if raise_item is not None:
                 if task is None or task['status'] in {'done', 'withdrawn'}:
                     episode = 0 if current is None else episode + 1
                     task = self._new_task(db, actor, False, project, self._text(raise_item['title']),
                                           self._context(raise_item['details'], raise_item['links']), {})
                 if task['status'] != 'waiting_on_beau':
-                    self._update_task(db, actor, False, task['id'], task['revision'], {}, {}, None,
-                                      'waiting_on_beau', dict(type='decision', text=self._bounded(
-                                          raise_item['text'], 300, 'invalid_waiting_item')), None)
+                    task = self._update_task(db, actor, False, task['id'], task['revision'], {}, {}, None,
+                                             'waiting_on_beau', dict(type='decision', text=self._bounded(
+                                                 raise_item['text'], 300, 'invalid_waiting_item')), None)
+                    wait = {name: task['waiting_on'][name] for name in ('by', 'at', 'type', 'text')}
                 state = 'firing'
             else:
                 waiting_on = task.get('waiting_on') if task is not None else None
-                if (task is not None and task['status'] == 'waiting_on_beau' and isinstance(waiting_on, dict)
-                        and waiting_on.get('by') == actor and waiting_on.get('type') == 'decision'
-                        and not waiting_on.get('restored_by')):
+                ours = current.get('wait') if current is not None else None
+                # Any other wait on the task (a human's, a restored one, or another decision by
+                # the same agent) stays; the episode still ends.
+                if (ours and task['status'] == 'waiting_on_beau' and isinstance(waiting_on, dict)
+                        and not waiting_on.get('restored_by')
+                        and all(waiting_on.get(name) == value for name, value in ours.items())):
                     self._withdraw_waiting(db, actor, task['id'], task['revision'], self._bounded(clear_reason, 500))
                 state = 'cleared'
             item = dict(id=identity, key=key, task_id=task['id'] if task is not None else current['task_id'],
-                        episode=episode, state=state)
+                        episode=episode, state=state, wait=wait)
             db.execute('INSERT INTO hub_entities(id,kind,data) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE '
                        'SET data=excluded.data WHERE hub_entities.kind=?', (identity, ALERT_BINDING, _json(item), ALERT_BINDING))
         return item

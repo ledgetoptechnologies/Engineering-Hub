@@ -23,8 +23,9 @@ continuous firing period: the item is raised once per episode, so Beau
 resolving it while the alert keeps firing is not undone; a complete read
 without the alert ends the episode (withdrawing an item still waiting) and the
 next firing raises the same task again. A task closed as done or withdrawn
-starts a new task at the next episode. A human's own wait on the task (or an
-item Beau restored) is never withdrawn; its episode still ends.
+starts a new task at the next episode. Clearing withdraws only the wait this
+router raised for the episode, matched by its recorded provenance (raiser and
+time); any other wait on the task stays, and its episode still ends.
 """
 import asyncio
 import html
@@ -32,6 +33,7 @@ import hashlib
 import json
 import logging
 import math
+import re
 from datetime import datetime
 import unicodedata
 
@@ -84,10 +86,13 @@ def _finite(text):
     return value
 
 
+# RFC3339 date-time as Prometheus writes it; checked before the (more lenient) calendar parse.
+RFC3339 = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2})')
+
+
 def _timestamp(value):
-    _need(type(value) is str and 0 < len(value) <= 64)
-    parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
-    _need(parsed.tzinfo is not None)
+    _need(type(value) is str and len(value) <= 64 and RFC3339.fullmatch(value) is not None)
+    datetime.fromisoformat(value.replace('Z', '+00:00'))  # calendar check (month 13, day 32, ...)
 
 
 def _optional_fields(alert):

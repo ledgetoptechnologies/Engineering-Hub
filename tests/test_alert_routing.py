@@ -344,6 +344,8 @@ def test_human_owned_wait_is_kept_while_its_episode_ends_and_peers_clear(env):
 
 
 @pytest.mark.parametrize('field', [{'activeAt': {}}, {'activeAt': 'yesterday'}, {'activeAt': '2026-12-05T10:00:00'},
+                                   {'activeAt': '2026-12-05X10:00:00Z'}, {'activeAt': '2026-12-05 10:00:00Z'},
+                                   {'activeAt': '20261205T100000Z'}, {'activeAt': '2026-13-05T10:00:00Z'},
                                    {'keepFiringSince': 7}, {'value': 'NaN'}, {'value': '1e999'}, {'value': 1.0}])
 def test_malformed_optional_field_makes_the_read_unknown(env, field):
     repo, prom, router = env
@@ -364,3 +366,17 @@ def test_content_range_partial_response_is_unknown(env):
     router._transport = httpx.MockTransport(lambda request: httpx.Response(
         200, stream=httpx.ByteStream(body()), headers={'content-range': 'items 0-0/2'}))
     assert poll(router) == 'unknown' and 'Alert critical: NodeDiskFull' in needs_me(repo)
+
+
+def test_clear_keeps_an_independent_decision_by_the_same_agent(env):
+    repo, prom, router = env
+    prom.responses = [(200, body(alert())), (200, body())]
+    poll(router)
+    item = needs_me(repo)['Alert critical: NodeDiskFull']
+    item = repo.resolve_waiting('human:1', item['id'], item['revision'])
+    repo.update_task('hermes', item['id'], item['revision'], status='waiting_on_beau',
+                     waiting={'type': 'decision', 'text': 'Unrelated Hermes question'})
+    assert poll(router) == 'complete'
+    kept = repo.get_task(item['id'])
+    assert kept['status'] == 'waiting_on_beau' and kept['waiting_on']['text'] == 'Unrelated Hermes question'
+    assert repo.alert_bindings()[alert_key(DISK)]['state'] == 'cleared'
