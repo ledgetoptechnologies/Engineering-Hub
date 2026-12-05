@@ -108,9 +108,13 @@ projects and capabilities required by a specific installation.
 
 Pending enrollment requests expire after ten minutes. New owner-UI approvals
 last until revoked; the legacy API approval default remains 24 hours. A session
-lasts at most 15 minutes. Sessions are not automatically exchanged or renewed.
-After session expiry, explicitly connect a new named session and reconnect the
-client. An expired approved installation has no renewal operation; it requires
+lasts at most 15 minutes. The `headers` helper command renews a missing or
+expiring named session from the approved installation, so MCP clients that call
+it as a header helper (Claude Code `headersHelper`) stay connected; `connect` still
+refuses an existing session name. Revoking or expiring the installation stops
+renewal. If a client reports `oauth_not_supported` or
+`session_token_missing_or_expired`, its header helper is failing: Hub MCP has no
+OAuth sign-in, so fix the helper rather than signing in. An expired approved installation has no renewal operation; it requires
 a fresh owner-approved pairing. Revoking a session ends that session; revoking
 an installation invalidates all its sessions. Existing family tokens remain a
 separate legacy credential path and are not converted or rotated by this mode.
