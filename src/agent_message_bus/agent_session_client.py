@@ -1,5 +1,6 @@
 """Human-operated staging pairing helper. Never print credentials except to a
 configured private header-helper pipe via the explicit ``headers`` command.
+``headers`` renews a missing or expired session from the approved installation.
 """
 from __future__ import annotations
 
@@ -137,13 +138,18 @@ def _write(path, data):
 
 
 @contextmanager
-def _profile_lock(directory):
+def _profile_lock(directory, wait=0.0):
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     path = directory / '.pairing.lock'
-    try:
-        descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    except FileExistsError:
-        raise ClientError('profile_operation_in_progress') from None
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            break
+        except FileExistsError:
+            if time.monotonic() >= deadline:
+                raise ClientError('profile_operation_in_progress') from None
+            time.sleep(0.05)
     try:
         os.close(descriptor)
         yield
@@ -175,6 +181,34 @@ def _request(origin, path, payload, token=None):
         raise ClientError('server_unavailable_profile_retained') from None
 
 
+def _transport_origin(profile, private_vpn):
+    selected_private = profile.get('private_vpn', False)
+    if type(selected_private) is not bool:
+        raise ClientError('invalid_private_profile')
+    if selected_private:
+        if not private_vpn:
+            raise ClientError('private_vpn_flag_required')
+        if urlsplit(_origin(profile.get('origin'))).scheme != 'https':
+            raise ClientError('invalid_private_profile')
+        return _private_origin(profile.get('private_origin'))
+    if private_vpn:
+        raise ClientError('private_vpn_profile_required')
+    if profile.get('private_origin') is not None:
+        raise ClientError('invalid_private_profile')
+    return _origin(profile.get('origin'))
+
+
+def _exchange(transport_origin, profile, session_path, label):
+    from datetime import datetime
+    result = _request(transport_origin, '/exchange', {'label': label}, profile['secret'])
+    issued = result['session']
+    expiry = datetime.fromisoformat(issued['expires_at'].replace('Z', '+00:00')).timestamp()
+    session = {'token': result['token'], 'expires_at': expiry,
+               'installation_id': profile['installation_id'], 'session_id': issued['id']}
+    _write(session_path, session)
+    return {**session, 'expires_at_text': issued['expires_at']}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Pair an isolated agent installation.')
     parser.add_argument('--profile-dir', type=Path, required=True)
@@ -198,9 +232,24 @@ def main(argv=None):
     directory = args.profile_dir.expanduser().absolute()
     installation_path = directory / 'installation.private'
     if args.command == 'headers':
-        session = _read(directory / (args.session + '.session.private'))
-        if type(session.get('expires_at')) not in (float, int) or session['expires_at'] <= time.time():
-            raise ClientError('session_expired_reconnect_explicitly')
+        session_path = directory / (args.session + '.session.private')
+
+        def current():
+            data = _read(session_path) if session_path.exists() else {}
+            # Renew only on actual expiry: the server clips sessions to the installation
+            # deadline, so an early-renew margin would mint a new session on every call.
+            fresh = type(data.get('expires_at')) in (float, int) and data['expires_at'] > time.time()
+            return data if fresh else None
+
+        session = current()
+        if session is None:
+            # Concurrent helper calls wait for one renewal and then reuse its result.
+            with _profile_lock(directory, wait=20.0):
+                session = current()
+                if session is None:
+                    profile = _read(installation_path)
+                    origin = _transport_origin(profile, profile.get('private_vpn', False))
+                    session = _exchange(origin, profile, session_path, 'auto-renew')
         token = session.get('token')
         if type(token) is not str or not re.fullmatch(r'ehs_[A-Za-z0-9_-]{43}', token):
             raise ClientError('invalid_private_profile')
@@ -240,40 +289,22 @@ def main(argv=None):
                               ('id', 'family', 'state', 'pairing_code', 'key_fingerprint', 'expires_at')}))
             return 0
         profile = _read(installation_path)
-        selected_private = profile.get('private_vpn', False)
-        if type(selected_private) is not bool:
-            raise ClientError('invalid_private_profile')
-        if selected_private:
-            if not args.private_vpn:
-                raise ClientError('private_vpn_flag_required')
-            owner_origin = _origin(profile.get('origin'))
-            if urlsplit(owner_origin).scheme != 'https':
-                raise ClientError('invalid_private_profile')
-            transport_origin = _private_origin(profile.get('private_origin'))
-        else:
-            if args.private_vpn:
-                raise ClientError('private_vpn_profile_required')
-            if profile.get('private_origin') is not None:
-                raise ClientError('invalid_private_profile')
-            transport_origin = _origin(profile.get('origin'))
+        transport_origin = _transport_origin(profile, args.private_vpn)
         session_path = directory / (args.session + '.session.private')
         if session_path.exists():
             raise ClientError('session_profile_exists_choose_a_new_name')
-        result = _request(transport_origin, '/exchange', {'label': args.label}, profile['secret'])
-        from datetime import datetime
-        issued = result['session']
-        expiry = datetime.fromisoformat(issued['expires_at'].replace('Z', '+00:00')).timestamp()
-        _write(session_path, {'token': result['token'], 'expires_at': expiry,
-                              'installation_id': profile['installation_id'], 'session_id': issued['id']})
-        print(json.dumps({'installation_id': profile['installation_id'], 'session_id': issued['id'],
-                          'expires_at': issued['expires_at'], 'mcp_url': transport_origin + '/mcp'}))
+        session = _exchange(transport_origin, profile, session_path, args.label)
+        print(json.dumps({'installation_id': profile['installation_id'], 'session_id': session['session_id'],
+                          'expires_at': session['expires_at_text'], 'mcp_url': transport_origin + '/mcp'}))
         return 0
 
 
 if __name__ == '__main__':
     try:
         raise SystemExit(main())
-    except (ClientError, OSError, ValueError, KeyError):
-        # Fixed failure only; no traceback/profile/server-response secret disclosure.
-        print('agent_connection_setup_failed; profile retained for local inspection', file=sys.stderr)
+    except (ClientError, OSError, ValueError, KeyError) as error:
+        # Fixed codes only; no traceback/profile/server-response secret disclosure.
+        reason = str(error) if isinstance(error, ClientError) else type(error).__name__
+        print('agent_connection_setup_failed: ' + reason + '; profile retained for local inspection',
+              file=sys.stderr)
         raise SystemExit(1) from None

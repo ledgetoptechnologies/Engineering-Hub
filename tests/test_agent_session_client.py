@@ -55,18 +55,93 @@ def test_connect_private_header_pipe_and_no_automatic_replacement(tmp_path, monk
     assert calls == [('/exchange', install)]
     assert client.main(['--profile-dir', str(tmp_path), 'headers', '--session', 'first']) == 0
     assert json.loads(capsys.readouterr().out) == {'Authorization': 'Bearer ' + session}
-    # Header retrieval is local and never silently renews a revoked connection.
+    # A valid session is served locally without another exchange.
     assert len(calls) == 1
     with pytest.raises(client.ClientError, match='session_profile_exists'):
         client.main(['--profile-dir', str(tmp_path), 'connect', '--session', 'first'])
 
 
-def test_expired_header_is_not_exchanged_or_printed(tmp_path, monkeypatch, capsys):
+def _installation(tmp_path, install):
+    client._write(tmp_path / 'installation.private', {
+        'origin': 'http://127.0.0.1:9911', 'family': 'claude', 'secret': install,
+        'installation_id': '00000000-0000-0000-0000-000000000001'})
+
+
+@pytest.mark.parametrize('expires_in', [None, -1])
+def test_headers_renews_missing_or_expired_session_from_installation(tmp_path, monkeypatch, capsys, expires_in):
+    # Regression: a stale session made Claude Code fall back to OAuth DCR (ingress_forbidden).
+    install, fresh = 'ehi_' + 'a' * 43, 'ehs_' + 'd' * 43
+    _installation(tmp_path, install)
+    if expires_in is not None:
+        client._write(tmp_path / 'beast.session.private', {'token': 'ehs_' + 'c' * 43,
+                                                         'expires_at': time.time() + expires_in})
+    calls = []
+
+    def request(origin, path, payload, token=None):
+        calls.append((origin, path, token))
+        return {'token': fresh, 'session': {'id': 'renewed', 'expires_at': '2030-01-01T00:00:00Z'}}
+
+    monkeypatch.setattr(client, '_request', request)
+    assert client.main(['--profile-dir', str(tmp_path), 'headers', '--session', 'beast']) == 0
+    assert json.loads(capsys.readouterr().out) == {'Authorization': 'Bearer ' + fresh}
+    assert calls == [('http://127.0.0.1:9911', '/exchange', install)]
+    assert client._read(tmp_path / 'beast.session.private')['token'] == fresh
+    assert not (tmp_path / '.pairing.lock').exists()
+    # The renewed session is reused until it expires.
+    assert client.main(['--profile-dir', str(tmp_path), 'headers', '--session', 'beast']) == 0
+    assert len(calls) == 1
+
+
+def test_headers_reuses_valid_clipped_session_without_minting(tmp_path, monkeypatch, capsys):
+    # Regression (Hermes, PR214): sessions clipped to the installation deadline were
+    # re-minted on every call until the server answered 429 session_limit.
+    _installation(tmp_path, 'ehi_' + 'a' * 43)
+    clipped = 'ehs_' + 'e' * 43
+    client._write(tmp_path / 'beast.session.private', {'token': clipped, 'expires_at': time.time() + 30})
+    monkeypatch.setattr(client, '_request', lambda *a, **k: pytest.fail('must not exchange'))
+    for _ in range(17):
+        assert client.main(['--profile-dir', str(tmp_path), 'headers', '--session', 'beast']) == 0
+        assert json.loads(capsys.readouterr().out) == {'Authorization': 'Bearer ' + clipped}
+
+
+def test_concurrent_headers_waits_for_renewal_and_reuses_it(tmp_path, monkeypatch, capsys):
+    # Regression (Hermes, PR214): a second caller failed on the renewal lock instead of waiting.
+    import threading
+    _installation(tmp_path, 'ehi_' + 'a' * 43)
+    renewed = 'ehs_' + 'f' * 43
+    monkeypatch.setattr(client, '_request', lambda *a, **k: pytest.fail('must reuse the other renewal'))
+    (tmp_path / '.pairing.lock').write_bytes(b'')  # another helper is mid-renewal
+    result = {}
+    waiter = threading.Thread(target=lambda: result.setdefault('code', client.main(
+        ['--profile-dir', str(tmp_path), 'headers', '--session', 'beast'])))
+    waiter.start()
+    time.sleep(0.3)
+    assert waiter.is_alive()
+    client._write(tmp_path / 'beast.session.private', {'token': renewed, 'expires_at': time.time() + 900})
+    (tmp_path / '.pairing.lock').unlink()
+    waiter.join(10)
+    assert result == {'code': 0}
+    assert json.loads(capsys.readouterr().out) == {'Authorization': 'Bearer ' + renewed}
+
+
+def test_headers_renewal_stops_after_installation_revoke(tmp_path, monkeypatch, capsys):
+    _installation(tmp_path, 'ehi_' + 'a' * 43)
     client._write(tmp_path / 'expired.session.private', {'token': 'ehs_' + 'c' * 43,
                                                        'expires_at': time.time() - 1})
-    monkeypatch.setattr(client, '_request', lambda *a, **k: pytest.fail('must not exchange'))
-    with pytest.raises(client.ClientError, match='session_expired'):
+
+    def revoked(*args, **kwargs):
+        raise client.ClientError('server_request_denied_401')
+
+    monkeypatch.setattr(client, '_request', revoked)
+    with pytest.raises(client.ClientError, match='server_request_denied_401'):
         client.main(['--profile-dir', str(tmp_path), 'headers', '--session', 'expired'])
+    assert capsys.readouterr().out == ''
+
+
+def test_headers_without_installation_never_prints(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(client, '_request', lambda *a, **k: pytest.fail('must not exchange'))
+    with pytest.raises(OSError):
+        client.main(['--profile-dir', str(tmp_path), 'headers', '--session', 'missing'])
     assert capsys.readouterr().out == ''
 
 

@@ -348,3 +348,26 @@ async def test_ingress_preserves_response_stream_and_propagates_cancellation(che
     scope["headers"] = [(b"cf-access-jwt-assertion", b"cancel")]
     with pytest.raises(asyncio.CancelledError):
         await middleware(scope, receive, send)
+
+
+@pytest.mark.parametrize("method,path", [("GET", "/.well-known/oauth-protected-resource"),
+                                         ("GET", "/.well-known/oauth-protected-resource/mcp"),
+                                         ("GET", "/.well-known/oauth-authorization-server"),
+                                         ("POST", "/register"), ("GET", "/authorize"), ("POST", "/token")])
+def test_agents_oauth_discovery_and_registration_name_the_rule(tmp_path, method, path):
+    # Regression: Claude Code's OAuth fallback got a bare ingress_forbidden.
+    with TestClient(create_app(settings(tmp_path)), base_url=ORIGIN) as client:
+        response = client.request(method, path)
+        assert response.status_code == 403
+        detail = response.json()["detail"]
+        assert detail["code"] == "oauth_not_supported"
+        assert "agent_session_client.py headers" in detail["hint"]
+
+
+def test_agents_mcp_without_token_says_session_missing_or_expired(tmp_path):
+    with TestClient(create_app(settings(tmp_path)), base_url=ORIGIN) as client:
+        response = client.post("/mcp", json={})
+        assert response.status_code == 401
+        assert response.json()["detail"]["code"] == "session_token_missing_or_expired"
+        wrong = client.post("/mcp", json={}, headers={"Authorization": "Bearer wrong"})
+        assert wrong.status_code == 401 and wrong.json()["detail"]["code"] == "unauthorized"
