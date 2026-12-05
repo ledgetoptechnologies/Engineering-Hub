@@ -109,7 +109,7 @@ projects and capabilities required by a specific installation.
 Pending enrollment requests expire after ten minutes. New owner-UI approvals
 last until revoked; the legacy API approval default remains 24 hours. A session
 lasts at most 15 minutes. The `headers` helper command renews a missing or
-expiring named session from the approved installation, so MCP clients that call
+expired named session from the approved installation, so MCP clients that call
 it as a header helper (Claude Code `headersHelper`) stay connected; `connect` still
 refuses an existing session name. Revoking or expiring the installation stops
 renewal. If a client reports `oauth_not_supported` or
