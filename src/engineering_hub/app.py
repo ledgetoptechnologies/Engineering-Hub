@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import json
 import re
@@ -554,6 +555,12 @@ def create_app(settings: Settings | None = None, *, repository=None, github_clie
         default_owner=inventory_browser_owner if (settings.infrastructure_config_path is None
                                         or settings.infrastructure_config_path == settings.infrastructure_default_path) else None)
     metrics_access = None
+    alert_router = None
+    if infrastructure.prometheus_origin is not None and settings.ingress_mode != 'browser':
+        from .alert_routing import AlertRouter
+        # Firing NAS Prometheus alerts become Needs Me items. Hermes owns Hub monitoring.
+        alert_router = AlertRouter(repo, infrastructure.prometheus_origin, actor='hermes',
+                                   project='engineering-hub')
 
     def clear_metrics_transport():
         if connection_service is not None and metrics_access is not None:
@@ -686,7 +693,13 @@ def create_app(settings: Settings | None = None, *, repository=None, github_clie
                     if (shared_staging is None and staging_module.controller is not None
                             and staging_module.config.auto_run):
                         await staging_module.controller.start()
-                    yield
+                    alert_task = asyncio.create_task(alert_router.run()) if alert_router is not None else None
+                    try:
+                        yield
+                    finally:
+                        if alert_task is not None:
+                            alert_task.cancel()
+                            await asyncio.gather(alert_task, return_exceptions=True)
                 finally:
                     if bus_app is not None:
                         # Retain bus identity/publisher/native source while accepted
@@ -830,6 +843,7 @@ def create_app(settings: Settings | None = None, *, repository=None, github_clie
     attach_infrastructure_routes(app, infrastructure.service, actor, metrics=infrastructure.metrics,
                                  metrics_identity=metrics_identity)
     app.state.infrastructure = infrastructure
+    app.state.alert_router = alert_router
     from .label_sets_api import attach_label_set_routes
     attach_label_set_routes(app, repository=label_sets, actor=actor, human=human)
     from .attachments_api import attach_image_routes
