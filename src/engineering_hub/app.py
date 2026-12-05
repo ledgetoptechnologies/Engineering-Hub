@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import json
 import re
@@ -63,6 +64,7 @@ class Settings:
     infrastructure_config_path: Path | None = None
     infrastructure_default_path: Path | None = None
     infrastructure_browser_owner: str | None = None
+    alert_routing_origin: str | None = None
 
     def __post_init__(self):
         if type(self.require_owned_ledger) is not bool:
@@ -89,6 +91,10 @@ class Settings:
             raise ValueError('Configured registry origin required')
         if self.registry_events_enabled and not self.registry_enabled:
             raise ValueError('Registry events require explicit registry enablement')
+        if self.alert_routing_origin is not None:
+            from .alert_routing import APPROVED_ORIGIN
+            if self.alert_routing_origin != APPROVED_ORIGIN.url or self.ingress_mode == 'browser':
+                raise ValueError('HUB_ALERT_ROUTING_ORIGIN must be the approved NAS Prometheus on an agent listener')
         from .ingress import validate_agent_hosts
         validate_agent_hosts(self.agent_allowed_hosts)
         if self.ingress_mode not in {"combined", "agents", "browser"}:
@@ -153,7 +159,8 @@ class Settings:
                                         if deployment is not None else path.parent / 'infrastructure.json'),
                    infrastructure_default_path=(deployment.state_root / 'infrastructure.json'
                                         if deployment is not None else path.parent / 'infrastructure.json'),
-                   infrastructure_browser_owner=os.environ.get('HUB_INFRASTRUCTURE_OWNER'))
+                   infrastructure_browser_owner=os.environ.get('HUB_INFRASTRUCTURE_OWNER'),
+                   alert_routing_origin=os.environ.get('HUB_ALERT_ROUTING_ORIGIN') or None)
 
 
 class Input(BaseModel):
@@ -556,11 +563,15 @@ def create_app(settings: Settings | None = None, *, repository=None, github_clie
                                         or settings.infrastructure_config_path == settings.infrastructure_default_path) else None)
     metrics_access = None
     alert_router = None
-    if infrastructure.prometheus_origin is not None and settings.ingress_mode != 'browser':
-        from .alert_routing import AlertRouter
-        # Firing NAS Prometheus alerts become Needs Me items. Hermes owns Hub monitoring.
-        alert_router = AlertRouter(repo, infrastructure.prometheus_origin, actor='hermes',
-                                   project='engineering-hub')
+    if settings.alert_routing_origin is not None:
+        from .alert_routing import APPROVED_ORIGIN, AlertRouter
+        # Off by default. Runs only where explicitly enabled and only in the process holding this
+        # ledger's infrastructure state lock, so two Hub processes never both route alerts.
+        if infrastructure.service is not None and infrastructure.prometheus_origin == APPROVED_ORIGIN:
+            # Firing NAS Prometheus alerts become Needs Me items. Hermes owns Hub monitoring.
+            alert_router = AlertRouter(repo, APPROVED_ORIGIN, actor='hermes', project='engineering-hub')
+        else:
+            logging.getLogger(__name__).warning('Alert routing not started: infrastructure state lock or approved origin missing')
 
     def clear_metrics_transport():
         if connection_service is not None and metrics_access is not None:

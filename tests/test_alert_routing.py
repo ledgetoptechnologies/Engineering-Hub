@@ -61,7 +61,7 @@ def test_firing_alert_is_one_escaped_needs_me_item_with_runbook(env):
     item = items['Alert critical: NodeDiskFull']
     assert item['waiting_on']['text'] == 'Disk &lt;b&gt;full&lt;/b&gt; on NAS'
     assert item['links'][0]['url'].endswith('README.md#alerts-what-each-means-and-the-first-fix')
-    assert len([t for t in repo.list_tasks() if t['details'].startswith('prometheus-alert: ')]) == 1
+    assert len(repo.list_tasks()) == 1 and len(repo.alert_bindings()) == 1
 
 
 def test_same_alertname_with_other_labels_is_its_own_item_and_missing_summary_uses_alertname(env):
@@ -93,6 +93,13 @@ def test_complete_read_without_alert_closes_and_flapping_reopens_same_item(env):
     (200, body(*[alert({**DISK, 'n': str(i)}) for i in range(MAX_ALERTS + 1)])),  # alert count capped
     (200, b' ' * (MAX_RESPONSE_BYTES + 1)),                      # byte cap
     (200, body({'labels': {'severity': 'critical'}, 'state': 'firing'})),  # malformed: no alertname
+    (200, body(alert(state='malformed-state'))),                 # Hermes PR215 hold: unknown state
+    (200, b'{"status":"success","data":{"alerts":[' + json.dumps(alert()).encode() + b'],"alerts":[]}}'),
+    (200, b'{"status":"success","data":{"alerts":[]},"warnings":["partial"]}'),
+    (200, b'{"status":"success","data":{"alerts":[{"labels":{"alertname":"A"},"state":"firing","value":NaN}]}}'),
+    (200, body(alert(), alert())),                               # repeated label set
+    (200, body({**alert(), 'extra': 1})),                        # unknown field
+    (200, body(alert({**DISK, 'alertname': '\u200b'}))),        # alertname not displayable
 ])
 def test_unknown_read_keeps_items_and_raises_one_unknown_item(env, failure):
     repo, prom, router = env
@@ -133,30 +140,118 @@ def test_parse_rejects_non_string_labels():
         parse_alerts(body({'labels': {'alertname': 'A', 'n': 1}, 'state': 'firing'}))
 
 
-def test_app_composes_router_for_agent_listeners_only(tmp_path):
-    from fastapi.testclient import TestClient
+def _settings(root, mode='agents', origin=None):
     from agent_message_bus.auth import AuthSettings
-    from engineering_hub.app import Settings, create_app
+    from engineering_hub.app import Settings
     from engineering_hub.auth import AuthConfig
-    ORIGIN = 'https://hub.example'
+    root.mkdir(exist_ok=True)
+    (root / 'ui').mkdir(exist_ok=True)
+    (root / 'ui' / 'index.html').write_text('ui')
+    # GitHub mode names a default owner, which composes the default NAS Prometheus origin.
+    auth = AuthConfig('https://hub.example', beau_github_id=42) if mode == 'agents' else AuthConfig(
+        'https://hub.example', beau_github_id=42, human_auth_mode='cloudflare_access',
+        cloudflare_issuer='https://hub-test.cloudflareaccess.com',
+        cloudflare_audience='hub-only', cloudflare_allowed_emails=('beau@example.com',))
+    return Settings(root / 'hub.db', AuthSettings('test-hermes', 'test-codex', claude_token='test-claude'),
+                    auth, root / 'ui', mode, alert_routing_origin=origin)
 
-    def settings(root, mode='agents'):
-        (root / 'ui').mkdir()
-        (root / 'ui' / 'index.html').write_text('ui')
-        # GitHub mode names a default owner, which composes the default NAS Prometheus origin.
-        auth = AuthConfig(ORIGIN, beau_github_id=42) if mode == 'agents' else AuthConfig(
-            ORIGIN, beau_github_id=42, human_auth_mode='cloudflare_access',
-            cloudflare_issuer='https://hub-test.cloudflareaccess.com',
-            cloudflare_audience='hub-only', cloudflare_allowed_emails=('beau@example.com',))
-        return Settings(root / 'hub.db', AuthSettings('test-hermes', 'test-codex', claude_token='test-claude'),
-                        auth, root / 'ui', mode)
-    (tmp_path / 'a').mkdir(); (tmp_path / 'b').mkdir()
-    agents = create_app(settings(tmp_path / 'a'))
-    assert agents.state.infrastructure.prometheus_origin is not None
-    assert type(agents.state.alert_router) is AlertRouter
-    with TestClient(agents, base_url=ORIGIN):  # lifespan starts and cancels the poller cleanly
+
+def test_routing_is_off_by_default_and_only_for_the_approved_origin(tmp_path):
+    from engineering_hub.app import create_app
+    assert create_app(_settings(tmp_path / 'off')).state.alert_router is None
+    for bad in ('http://192.168.50.80:9090', 'http://10.0.0.1:30104', 'https://192.168.50.80:30104'):
+        with pytest.raises(ValueError, match='HUB_ALERT_ROUTING_ORIGIN'):
+            _settings(tmp_path / 'bad', origin=bad)
+    with pytest.raises(ValueError, match='HUB_ALERT_ROUTING_ORIGIN'):
+        _settings(tmp_path / 'browser', 'browser', origin='http://192.168.50.80:30104')
+
+
+def test_only_the_ledger_owner_process_routes_and_lifespan_stops_it(tmp_path):
+    from fastapi.testclient import TestClient
+    from engineering_hub.app import create_app
+    first = create_app(_settings(tmp_path / 'hub', origin='http://192.168.50.80:30104'))
+    assert type(first.state.alert_router) is AlertRouter
+    # A second process on the same ledger cannot take the infrastructure state lock.
+    assert create_app(_settings(tmp_path / 'hub', origin='http://192.168.50.80:30104')).state.alert_router is None
+    with TestClient(first, base_url='https://hub.example'):  # lifespan starts and cancels the poller
         pass
-    assert create_app(settings(tmp_path / 'b', 'browser')).state.alert_router is None
+
+
+def test_cancel_during_apply_waits_for_the_accepted_write(env, monkeypatch):
+    import threading
+    repo, prom, router = env
+    started, release, finished = threading.Event(), threading.Event(), threading.Event()
+    real_apply = router.apply
+
+    def held_apply(outcome, value):
+        started.set()
+        release.wait(5)
+        real_apply(outcome, value)
+        finished.set()
+
+    monkeypatch.setattr(router, 'apply', held_apply)
+    prom.responses = [(200, body(alert()))]
+
+    async def scenario():
+        task = asyncio.create_task(router.poll_once())
+        await asyncio.to_thread(started.wait, 5)
+        task.cancel()
+        await asyncio.sleep(0.2)
+        assert not task.done()  # cancellation waits for the accepted ledger write
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert finished.is_set()
+
+    asyncio.run(scenario())
+    assert list(needs_me(repo)) == ['Alert critical: NodeDiskFull']
+
+
+def test_beau_resolution_is_kept_while_firing_and_next_episode_reraises(env):
+    repo, prom, router = env
+    prom.responses = [(200, body(alert()))] * 2 + [(200, body()), (200, body(alert()))]
+    poll(router)
+    item = needs_me(repo)['Alert critical: NodeDiskFull']
+    repo.resolve_waiting('human:1', item['id'], item['revision'], note='Seen')
+    poll(router)
+    assert needs_me(repo) == {}  # still firing, but Beau resolved it this episode
+    poll(router)  # cleared
+    poll(router)  # fires again: same task raised again
+    assert needs_me(repo)['Alert critical: NodeDiskFull']['id'] == item['id']
+
+
+def test_done_task_starts_a_new_task_next_episode(env):
+    repo, prom, router = env
+    prom.responses = [(200, body(alert())), (200, body()), (200, body(alert()))]
+    poll(router)
+    item = needs_me(repo)['Alert critical: NodeDiskFull']
+    repo.resolve_waiting('human:1', item['id'], item['revision'])
+    item = repo.get_task(item['id'])
+    repo.update_task('human:1', item['id'], item['revision'], status='done')
+    poll(router)
+    poll(router)
+    again = needs_me(repo)['Alert critical: NodeDiskFull']
+    assert again['id'] != item['id'] and repo.get_task(item['id'])['status'] == 'done'
+
+
+def test_empty_display_summary_falls_back_and_peers_still_route(env):
+    repo, prom, router = env
+    peer = alert({**DISK, 'alertname': 'HealthyPeer'})
+    prom.responses = [(200, body(alert(summary='\u200b'), peer))]
+    poll(router)
+    texts = sorted(t['waiting_on']['text'] for t in repo.list_tasks() if t['status'] == 'waiting_on_beau')
+    assert texts == ['Disk &lt;b&gt;full&lt;/b&gt; on NAS', 'NodeDiskFull']
+
+
+def test_unexpected_error_is_not_swallowed_but_conflicts_are(env, monkeypatch):
+    from engineering_hub.repository import HubError
+    repo, prom, router = env
+    prom.responses = [(200, body(alert())), (200, body(alert()))]
+    monkeypatch.setattr(repo, 'update_task', lambda *a, **k: (_ for _ in ()).throw(HubError('revision_conflict', 409)))
+    assert poll(router) == 'complete'  # isolated: retried next poll
+    monkeypatch.setattr(repo, 'update_task', lambda *a, **k: (_ for _ in ()).throw(HubError('forbidden', 403)))
+    with pytest.raises(HubError):
+        poll(router)
 
 
 def test_run_survives_a_failing_poll(env, monkeypatch):

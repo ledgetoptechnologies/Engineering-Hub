@@ -25,6 +25,8 @@ TASK_STATUS_ACTIONS = ('task.created', 'task.proposed', 'task.claimed', 'task.cl
 UPDATE_STATUSES = frozenset({'waiting_on_beau', 'done', 'assigned', 'claimed', 'in_review', 'verified'})
 MAX_ACCEPTANCE, MAX_NOTES = 20, 50
 TASK_UPDATE_RECEIPT = 'task_update_receipt'
+# Server-only alert routing bindings: no API, MCP tool or actor can write this kind.
+ALERT_BINDING = 'alert_binding'
 # Long backlog text left out of hub_overview; hub_task_get returns the full record.
 OVERVIEW_OMITTED = frozenset({'acceptance', 'notes', 'request_text', 'completion_evidence', 'waiting_resolved'})
 # Audit actions that record who created a task or decision. Withdrawal by an agent
@@ -705,6 +707,23 @@ class HubRepository:
 
     def get_task(self, identity):
         return self._read(identity, 'task')
+
+    def alert_bindings(self):
+        """{alert key: binding} written only by put_alert_binding (alert routing)."""
+        return {item['key']: item for item in self._list(ALERT_BINDING)}
+
+    def put_alert_binding(self, key, task_id, episode, state):
+        """Bind one alert identity to its task. Server-internal: not reachable from any route."""
+        if (type(key) is not str or re.fullmatch(r'[0-9a-f]{64}|unknown', key) is None or type(episode) is not int
+                or episode < 0 or state not in {'raising', 'firing', 'cleared'} or type(task_id) is not str):
+            raise HubError('invalid_alert_binding')
+        item = dict(id='alert-binding:' + key, key=key, task_id=task_id, episode=episode, state=state)
+        with self._transaction() as db:
+            self._get(db, task_id, 'task')
+            db.execute('INSERT INTO hub_entities(id,kind,data) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE '
+                       'SET data=excluded.data WHERE hub_entities.kind=?',
+                       (item['id'], ALERT_BINDING, _json(item), ALERT_BINDING))
+        return item
 
     def claim_task(self, actor, identity, expected_revision):
         self._actor(actor, agent=True)
