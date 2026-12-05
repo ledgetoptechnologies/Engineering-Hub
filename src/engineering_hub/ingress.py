@@ -20,6 +20,16 @@ def _within(path, prefix):
     return path == prefix or path.startswith(prefix + "/")
 
 
+SESSION_HINT = ("Hub MCP has no OAuth sign-in. Send an ehs_ session token from "
+                "agent_session_client.py headers; if that helper failed, its session is "
+                "missing or expired, so update the helper or run its connect command.")
+
+
+def _oauth_path(path):
+    return path.startswith("/.well-known/oauth") or any(
+        _within(path, prefix) for prefix in ("/register", "/authorize", "/token"))
+
+
 def validate_agent_hosts(hosts):
     """Exact MCP Host allowlist only; never a browser/proxy trust decision."""
     if type(hosts) is not tuple:
@@ -82,8 +92,9 @@ class HubIngressMiddleware:
             await self.app(scope, receive, send)
             return
 
-        async def deny(code="ingress_forbidden", status=403):
-            await JSONResponse({"detail": {"code": code}}, status_code=status,
+        async def deny(code="ingress_forbidden", status=403, hint=None):
+            detail = {"code": code, **({"hint": hint} if hint else {})}
+            await JSONResponse({"detail": detail}, status_code=status,
                                headers={"Cache-Control": "no-store"})(scope, receive, send)
 
         path = scope.get("path", "")
@@ -106,6 +117,10 @@ class HubIngressMiddleware:
             await self.app(scope, receive, send)
             return
         if self.mode == "agents":
+            if _oauth_path(path):
+                # MCP clients fall back to OAuth discovery/registration after a 401.
+                await deny("oauth_not_supported", hint=SESSION_HINT)
+                return
             if within(path, AGENT_SESSION_PREFIX):
                 await self.session_boundary(scope, receive, send)
                 return
@@ -115,6 +130,9 @@ class HubIngressMiddleware:
                     or not (_within(path, "/mcp") or _within(path, "/api/hub/v1")
                             or bus_api or bus_admin)):
                 await deny()
+                return
+            if not authorizations and path.rstrip("/") == "/mcp":
+                await deny("session_token_missing_or_expired", 401, SESSION_HINT)
                 return
             if len(authorizations) != 1:
                 await deny("unauthorized", 401)
