@@ -25,6 +25,8 @@ TASK_STATUS_ACTIONS = ('task.created', 'task.proposed', 'task.claimed', 'task.cl
 UPDATE_STATUSES = frozenset({'waiting_on_beau', 'done', 'assigned', 'claimed', 'in_review', 'verified'})
 MAX_ACCEPTANCE, MAX_NOTES = 20, 50
 TASK_UPDATE_RECEIPT = 'task_update_receipt'
+# Server-only alert routing bindings: no API, MCP tool or actor can write this kind.
+ALERT_BINDING = 'alert_binding'
 # Long backlog text left out of hub_overview; hub_task_get returns the full record.
 OVERVIEW_OMITTED = frozenset({'acceptance', 'notes', 'request_text', 'completion_evidence', 'waiting_resolved'})
 # Audit actions that record who created a task or decision. Withdrawal by an agent
@@ -318,14 +320,17 @@ class HubRepository:
                 if prior['fingerprint'] != fingerprint:
                     raise HubError('idempotency_conflict', 409)
                 return self._get(db, prior['entity_id'], 'task')
-            provenance = {} if human else dict(proposed_by=actor, **(
-                {'proposed_family': session_context.family(actor)} if session_context.actor_allowed(actor) else {}))
-            item = dict(id=str(uuid.uuid4()), project=project, title=title, status='assigned', owner=None,
-                        candidate_commit=None, review=None, repair_count=0, **provenance, **context)
-            item.update(backlog)
-            item = self._save(db, actor, 'task.created', 'task', item, new=True)
+            item = self._new_task(db, actor, human, project, title, context, backlog)
             db.execute('INSERT INTO hub_requests VALUES(?,?,?,?)', (actor, key, fingerprint, item['id']))
             return item
+
+    def _new_task(self, db, actor, human, project, title, context, backlog):
+        provenance = {} if human else dict(proposed_by=actor, **(
+            {'proposed_family': session_context.family(actor)} if session_context.actor_allowed(actor) else {}))
+        item = dict(id=str(uuid.uuid4()), project=project, title=title, status='assigned', owner=None,
+                    candidate_commit=None, review=None, repair_count=0, **provenance, **context)
+        item.update(backlog)
+        return self._save(db, actor, 'task.created', 'task', item, new=True)
 
     def _is_owner(self, item, actor):
         owner = item.get('owner')
@@ -554,38 +559,41 @@ class HubRepository:
             reason = bounded_text(reason, 500)
         except ValueError:
             raise HubError('invalid_reason') from None
-        family = session_context.family(actor)
         with self._transaction() as db:
-            item = self._get(db, identity, 'task')
-            self._project(item['project'], db, require_active=False)
-            prior = item.get('waiting_withdrawn')
-            if (item['status'] != 'waiting_on_beau' and isinstance(prior, dict) and prior.get('by') == actor
-                    and prior.get('reason') == reason and item['revision'] == expected_revision + 1):
-                return item
-            self._cas(item, expected_revision)
-            waiting_on = item.get('waiting_on')
-            if item['status'] != 'waiting_on_beau' or not waiting_on:
-                if item.get('waiting_resolved'):
-                    raise HubError('waiting_already_answered', 409)
-                raise HubError('not_waiting', 409)
-            if self._waiting_raiser_family(db, identity, waiting_on) != family:
-                raise HubError('waiting_not_raised_by_you', 403)
-            if waiting_on.get('type') != 'decision':
-                raise HubError('waiting_action_needs_owner', 409)
-            # Beau restored this item after an earlier withdrawal: it stays until he clears it.
-            if waiting_on.get('restored_by'):
-                raise HubError('waiting_restored_by_owner', 409)
-            now = datetime.now(timezone.utc).isoformat()
-            item.pop('waiting_on')
-            record = dict(type=waiting_on['type'], text=waiting_on['text'],
-                          previous_status=waiting_on['previous_status'], raised_by=waiting_on['by'],
-                          raised_at=waiting_on['at'], by=actor, at=now, reason=reason)
-            if waiting_on.get('by_family'):
-                record['raised_by_family'] = waiting_on['by_family']
-            if session_context.actor_allowed(actor):
-                record['by_family'] = family
-            item.update(status=waiting_on['previous_status'], waiting_withdrawn=record)
-            return self._save(db, actor, 'task.waiting_withdrawn', 'task', item)
+            return self._withdraw_waiting(db, actor, identity, expected_revision, reason)
+
+    def _withdraw_waiting(self, db, actor, identity, expected_revision, reason):
+        family = session_context.family(actor)
+        item = self._get(db, identity, 'task')
+        self._project(item['project'], db, require_active=False)
+        prior = item.get('waiting_withdrawn')
+        if (item['status'] != 'waiting_on_beau' and isinstance(prior, dict) and prior.get('by') == actor
+                and prior.get('reason') == reason and item['revision'] == expected_revision + 1):
+            return item
+        self._cas(item, expected_revision)
+        waiting_on = item.get('waiting_on')
+        if item['status'] != 'waiting_on_beau' or not waiting_on:
+            if item.get('waiting_resolved'):
+                raise HubError('waiting_already_answered', 409)
+            raise HubError('not_waiting', 409)
+        if self._waiting_raiser_family(db, identity, waiting_on) != family:
+            raise HubError('waiting_not_raised_by_you', 403)
+        if waiting_on.get('type') != 'decision':
+            raise HubError('waiting_action_needs_owner', 409)
+        # Beau restored this item after an earlier withdrawal: it stays until he clears it.
+        if waiting_on.get('restored_by'):
+            raise HubError('waiting_restored_by_owner', 409)
+        now = datetime.now(timezone.utc).isoformat()
+        item.pop('waiting_on')
+        record = dict(type=waiting_on['type'], text=waiting_on['text'],
+                      previous_status=waiting_on['previous_status'], raised_by=waiting_on['by'],
+                      raised_at=waiting_on['at'], by=actor, at=now, reason=reason)
+        if waiting_on.get('by_family'):
+            record['raised_by_family'] = waiting_on['by_family']
+        if session_context.actor_allowed(actor):
+            record['by_family'] = family
+        item.update(status=waiting_on['previous_status'], waiting_withdrawn=record)
+        return self._save(db, actor, 'task.waiting_withdrawn', 'task', item)
 
     def restore_waiting(self, actor, identity, expected_revision):
         """Human-only undo of an agent's withdrawn waiting item: it is waiting on Beau again."""
@@ -705,6 +713,68 @@ class HubRepository:
 
     def get_task(self, identity):
         return self._read(identity, 'task')
+
+    def alert_bindings(self):
+        """{alert key: binding} written only by apply_alert_episode (alert routing)."""
+        return {item['key']: item for item in self._list(ALERT_BINDING)}
+
+    def apply_alert_episode(self, actor, project, key, expected, *, raise_item=None, clear_reason=None):
+        """Alert routing's only writer: one transaction moves the alert's episode binding and its task.
+
+        expected is the binding the caller read (None if none); a changed binding is a revision
+        conflict. Raising reuses the bound open task (else creates one, with no public request key)
+        and puts it waiting unless this episode already raised it or a human wait is in place.
+        Clearing withdraws only the router's own unrestored decision item; a human's or restored
+        wait stays, and the episode ends either way. Task changes use the ordinary audited paths.
+        """
+        self._actor(actor, agent=True)
+        if (type(key) is not str or re.fullmatch(r'[0-9a-f]{64}|unknown', key) is None
+                or (raise_item is None) == (clear_reason is None)):
+            raise HubError('invalid_alert_binding')
+        identity = 'alert-binding:' + key
+        with self._transaction() as db:
+            self._project(project, db)
+            row = db.execute('SELECT data FROM hub_entities WHERE id=? AND kind=?', (identity, ALERT_BINDING)).fetchone()
+            current = json.loads(row['data']) if row else None
+            if current != expected:
+                raise HubError('revision_conflict', 409)
+            if current is not None and current['state'] == ('firing' if raise_item else 'cleared'):
+                return current  # This episode was already raised (or already ended).
+            task = None
+            if current is not None:
+                found = db.execute("SELECT data FROM hub_entities WHERE id=? AND kind='task'",
+                                   (current['task_id'],)).fetchone()
+                task = json.loads(found['data']) if found else None
+                if task is not None and task.get('project') != project:
+                    task = None
+            episode = 0 if current is None else current['episode']
+            wait = None  # provenance of the wait this episode raised; only that wait is ever withdrawn
+            if raise_item is not None:
+                if task is None or task['status'] in {'done', 'withdrawn'}:
+                    episode = 0 if current is None else episode + 1
+                    task = self._new_task(db, actor, False, project, self._text(raise_item['title']),
+                                          self._context(raise_item['details'], raise_item['links']), {})
+                if task['status'] != 'waiting_on_beau':
+                    task = self._update_task(db, actor, False, task['id'], task['revision'], {}, {}, None,
+                                             'waiting_on_beau', dict(type='decision', text=self._bounded(
+                                                 raise_item['text'], 300, 'invalid_waiting_item')), None)
+                    wait = {name: task['waiting_on'][name] for name in ('by', 'at', 'type', 'text')}
+                state = 'firing'
+            else:
+                waiting_on = task.get('waiting_on') if task is not None else None
+                ours = current.get('wait') if current is not None else None
+                # Any other wait on the task (a human's, a restored one, or another decision by
+                # the same agent) stays; the episode still ends.
+                if (ours and task['status'] == 'waiting_on_beau' and isinstance(waiting_on, dict)
+                        and not waiting_on.get('restored_by')
+                        and all(waiting_on.get(name) == value for name, value in ours.items())):
+                    self._withdraw_waiting(db, actor, task['id'], task['revision'], self._bounded(clear_reason, 500))
+                state = 'cleared'
+            item = dict(id=identity, key=key, task_id=task['id'] if task is not None else current['task_id'],
+                        episode=episode, state=state, wait=wait)
+            db.execute('INSERT INTO hub_entities(id,kind,data) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE '
+                       'SET data=excluded.data WHERE hub_entities.kind=?', (identity, ALERT_BINDING, _json(item), ALERT_BINDING))
+        return item
 
     def claim_task(self, actor, identity, expected_revision):
         self._actor(actor, agent=True)
