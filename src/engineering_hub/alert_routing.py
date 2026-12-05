@@ -16,12 +16,15 @@ is unknown: it changes no alert item and raises (or keeps) one 'alerts unknown'
 item, which closes on the next complete read.
 
 Identity is the alert's full label set. Each identity is bound to its task by
-a server-only binding record, never by editable task text. An episode is one
+a server-only binding record, never by editable task text or a public request
+key; HubRepository.apply_alert_episode moves the binding and the task in one
+transaction through the ordinary audited task paths. An episode is one
 continuous firing period: the item is raised once per episode, so Beau
 resolving it while the alert keeps firing is not undone; a complete read
 without the alert ends the episode (withdrawing an item still waiting) and the
 next firing raises the same task again. A task closed as done or withdrawn
-starts a new task at the next episode.
+starts a new task at the next episode. A human's own wait on the task (or an
+item Beau restored) is never withdrawn; its episode still ends.
 """
 import asyncio
 import html
@@ -29,6 +32,7 @@ import hashlib
 import json
 import logging
 import math
+from datetime import datetime
 import unicodedata
 
 import httpx
@@ -47,10 +51,9 @@ STATES = frozenset({'firing', 'pending', 'inactive'})
 ALERT_FIELDS = frozenset({'labels', 'annotations', 'state', 'activeAt', 'value', 'keepFiringSince'})
 RUNBOOK = ('https://github.com/ledgetoptechnologies/LedgeTop-Ops/blob/main/k3s/monitoring/README.md'
            '#alerts-what-each-means-and-the-first-fix')
-CLOSED = frozenset({'done', 'withdrawn'})
-# Expected races with Beau or another writer: the item is retried at the next poll.
-EXPECTED = frozenset({'revision_conflict', 'waiting_on_beau', 'not_waiting', 'waiting_already_answered',
-                      'waiting_restored_by_owner', 'task_closed'})
+# A concurrent change to the binding or task: the item is retried at the next poll. Protected
+# human waits are not errors; apply_alert_episode leaves them in place.
+EXPECTED = frozenset({'revision_conflict'})
 log = logging.getLogger(__name__)
 
 
@@ -75,10 +78,32 @@ def _reject_constant(name):
     raise ValueError('non-finite JSON number')
 
 
+def _finite(text):
+    value = float(text)
+    _need(math.isfinite(value))  # 1e999 parses to inf without reaching parse_constant
+    return value
+
+
+def _timestamp(value):
+    _need(type(value) is str and 0 < len(value) <= 64)
+    parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
+    _need(parsed.tzinfo is not None)
+
+
+def _optional_fields(alert):
+    """Supplied optional fields must have Prometheus's types; malformed rows make the read unknown."""
+    for name in ('activeAt', 'keepFiringSince'):
+        if name in alert:
+            _timestamp(alert[name])
+    if 'value' in alert:
+        _need(type(alert['value']) is str and len(alert['value']) <= 64)
+        _finite(alert['value'])
+
+
 def parse_alerts(raw):
     """Complete response bytes to {key: alert}; ValueError for anything not provably complete."""
     _need(type(raw) is bytes and len(raw) <= MAX_RESPONSE_BYTES)
-    data = json.loads(raw, object_pairs_hook=_strict_object, parse_constant=_reject_constant)
+    data = json.loads(raw, object_pairs_hook=_strict_object, parse_constant=_reject_constant, parse_float=_finite)
     _need(type(data) is dict and set(data) <= {'status', 'data', 'warnings', 'infos'})
     _need(data.get('status') == 'success' and type(data.get('data')) is dict and set(data['data']) == {'alerts'})
     _need(all(data.get(name, []) == [] for name in ('warnings', 'infos')))  # any warning: maybe partial
@@ -87,6 +112,7 @@ def parse_alerts(raw):
     firing, seen = {}, set()
     for alert in alerts:
         _need(type(alert) is dict and set(alert) <= ALERT_FIELDS and alert.get('state') in STATES)
+        _optional_fields(alert)
         labels, annotations = alert.get('labels'), alert.get('annotations', {})
         _need(type(labels) is dict and 0 < len(labels) <= MAX_LABELS and type(annotations) is dict)
         _need(all(type(k) is str and type(v) is str for k, v in (*labels.items(), *annotations.items())))
@@ -118,6 +144,10 @@ class AlertRouter:
             async with client.stream('GET', self.origin.url + ALERTS_PATH) as response:
                 _need(response.status_code == 200)
                 _need(response.headers.get('content-encoding', 'identity').lower() == 'identity')
+                _need('content-range' not in response.headers)  # explicit partial evidence
+                sizes = response.headers.get_list('content-length')
+                _need(len(sizes) <= 1 and (not sizes or len(sizes[0]) <= 9 and sizes[0].isdigit()
+                      and int(sizes[0]) <= MAX_RESPONSE_BYTES))
                 result = bytearray()
                 async for part in response.aiter_raw():
                     _need(len(result) + len(part) <= MAX_RESPONSE_BYTES)
@@ -126,57 +156,22 @@ class AlertRouter:
 
     async def read(self):
         """('complete', {key: alert}) or ('unknown', reason)."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + FETCH_DEADLINE_SECONDS
         try:
-            async with asyncio.timeout(FETCH_DEADLINE_SECONDS):
-                return 'complete', parse_alerts(await self._fetch())
+            async with asyncio.timeout_at(deadline):
+                alerts = parse_alerts(await self._fetch())
+            _need(loop.time() < deadline)  # as the Machine health reader: parsing counts too
+            return 'complete', alerts
         except TimeoutError:
             return 'unknown', 'timed out'
         except (httpx.HTTPError, ValueError, TypeError, RecursionError, UnicodeError):
             return 'unknown', 'failed, capped or unreadable response'
 
-    def _bound_task(self, binding):
-        if binding is None:
-            return None
+    def _episode(self, key, binding, **change):
+        """One atomic repository transition; expected races are retried at the next poll."""
         try:
-            task = self.repository.get_task(binding['task_id'])
-        except HubError:
-            return None
-        return task if task.get('project') == self.project else None
-
-    def _raise(self, key, binding, alert):
-        """Raise the item once per firing episode."""
-        task = self._bound_task(binding)
-        episode = 0 if binding is None else binding['episode']
-        if binding is not None and binding['state'] == 'firing':
-            return  # Raised this episode; Beau may have resolved or closed it. Never undo that.
-        if task is None or task['status'] in CLOSED:
-            episode = episode + 1 if binding is not None else 0
-            task = self.repository.create_task(
-                self.actor, self.project, alert['title'], f'prom-alert:{key}:{episode}',
-                details=alert['details'], links=[{'label': 'Alert runbook', 'url': RUNBOOK}])
-            self.repository.put_alert_binding(key, task['id'], episode, 'raising')
-        if task['status'] != 'waiting_on_beau':
-            self.repository.update_task(self.actor, task['id'], task['revision'], status='waiting_on_beau',
-                                        waiting={'type': 'decision', 'text': alert['text']})
-        self.repository.put_alert_binding(key, task['id'], episode, 'firing')
-
-    def _clear(self, key, binding, reason):
-        """End the episode: withdraw the item if it is still waiting."""
-        if binding['state'] == 'cleared':
-            return
-        task = self._bound_task(binding)
-        if task is not None and task['status'] == 'waiting_on_beau':
-            try:
-                self.repository.withdraw_waiting(self.actor, task['id'], task['revision'], reason)
-            except HubError as error:
-                # Beau restored or answered it: his item stays, but the episode still ends.
-                if error.code not in {'waiting_restored_by_owner', 'waiting_already_answered'}:
-                    raise
-        self.repository.put_alert_binding(key, binding['task_id'], binding['episode'], 'cleared')
-
-    def _isolated(self, operation, key, *args):
-        try:
-            operation(key, *args)
+            self.repository.apply_alert_episode(self.actor, self.project, key, binding, **change)
         except HubError as error:
             if error.code not in EXPECTED:
                 raise
@@ -187,16 +182,17 @@ class AlertRouter:
         if outcome != 'complete':
             text = clean(f'NAS Prometheus alerts are unknown ({value}). Open alerts stay open until a '
                          'complete read.', 300)
-            self._isolated(self._raise, UNKNOWN_KEY, bindings.get(UNKNOWN_KEY),
-                           dict(title='Alerts unknown: NAS Prometheus', text=text,
-                                details='The last NAS Prometheus alert read was not complete.'))
+            self._episode(UNKNOWN_KEY, bindings.get(UNKNOWN_KEY), raise_item=dict(
+                title='Alerts unknown: NAS Prometheus', text=text, links=[{'label': 'Alert runbook', 'url': RUNBOOK}],
+                details='The last NAS Prometheus alert read was not complete.'))
             return
         for key, alert in value.items():
-            self._isolated(self._raise, key, bindings.get(key), alert)
+            self._episode(key, bindings.get(key), raise_item=dict(
+                alert, links=[{'label': 'Alert runbook', 'url': RUNBOOK}]))
         for key, binding in bindings.items():
             if key not in value:
-                self._isolated(self._clear, key, binding, 'Cleared in a complete Prometheus read'
-                               if key != UNKNOWN_KEY else 'Prometheus alerts read completely again')
+                self._episode(key, binding, clear_reason='Cleared in a complete Prometheus read'
+                              if key != UNKNOWN_KEY else 'Prometheus alerts read completely again')
 
     async def poll_once(self):
         outcome, value = await self.read()

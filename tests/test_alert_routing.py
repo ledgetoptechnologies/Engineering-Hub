@@ -247,9 +247,9 @@ def test_unexpected_error_is_not_swallowed_but_conflicts_are(env, monkeypatch):
     from engineering_hub.repository import HubError
     repo, prom, router = env
     prom.responses = [(200, body(alert())), (200, body(alert()))]
-    monkeypatch.setattr(repo, 'update_task', lambda *a, **k: (_ for _ in ()).throw(HubError('revision_conflict', 409)))
+    monkeypatch.setattr(repo, 'apply_alert_episode', lambda *a, **k: (_ for _ in ()).throw(HubError('revision_conflict', 409)))
     assert poll(router) == 'complete'  # isolated: retried next poll
-    monkeypatch.setattr(repo, 'update_task', lambda *a, **k: (_ for _ in ()).throw(HubError('forbidden', 403)))
+    monkeypatch.setattr(repo, 'apply_alert_episode', lambda *a, **k: (_ for _ in ()).throw(HubError('forbidden', 403)))
     with pytest.raises(HubError):
         poll(router)
 
@@ -269,3 +269,98 @@ def test_run_survives_a_failing_poll(env, monkeypatch):
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(router.run())
     assert len(calls) == 2
+
+
+def _fail_once(monkeypatch, repo, name):
+    """Make the repository step `name` raise once, inside apply_alert_episode's transaction."""
+    real = getattr(repo, name)
+    calls = []
+
+    def failing(*args, **kwargs):
+        if not calls:
+            calls.append(1)
+            raise RuntimeError('injected inside the episode transaction')
+        return real(*args, **kwargs)
+    monkeypatch.setattr(repo, name, failing)
+
+
+def test_failed_raise_commits_nothing_and_human_resolution_then_survives(env, monkeypatch):
+    repo, prom, router = env
+    prom.responses = [(200, body(alert()))] * 3
+    _fail_once(monkeypatch, repo, '_update_task')  # the raise, after the task row was created
+    with pytest.raises(RuntimeError):
+        poll(router)
+    assert repo.list_tasks() == [] and repo.alert_bindings() == {}  # task, wait and binding rolled back together
+    poll(router)
+    item = needs_me(repo)['Alert critical: NodeDiskFull']
+    repo.resolve_waiting('human:1', item['id'], item['revision'])
+    poll(router)  # same episode, fresh router state: not re-raised
+    assert needs_me(repo) == {} and len(repo.list_tasks()) == 1
+
+
+def test_failed_clear_commits_nothing_and_next_firing_stays_raised(env, monkeypatch):
+    repo, prom, router = env
+    prom.responses = [(200, body(alert())), (200, body()), (200, body(alert())), (200, body()), (200, body(alert()))]
+    poll(router)
+    item = needs_me(repo)['Alert critical: NodeDiskFull']
+    _fail_once(monkeypatch, repo, '_withdraw_waiting')
+    with pytest.raises(RuntimeError):
+        poll(router)
+    binding = repo.alert_bindings()[alert_key(DISK)]
+    assert binding['state'] == 'firing' and needs_me(repo)['Alert critical: NodeDiskFull']['id'] == item['id']
+    poll(router)  # firing again: still the same raised item
+    assert needs_me(repo)['Alert critical: NodeDiskFull']['id'] == item['id']
+    poll(router)
+    assert needs_me(repo) == {}
+    poll(router)  # a later firing raises it again
+    assert needs_me(repo)['Alert critical: NodeDiskFull']['id'] == item['id']
+
+
+def test_public_request_key_cannot_block_or_capture_the_alert_identity(env):
+    repo, prom, router = env
+    decoy = repo.create_task('hermes', 'engineering-hub', 'Unrelated', f'prom-alert:{alert_key(DISK)}:0')
+    prom.responses = [(200, body(alert()))]
+    poll(router)
+    item = needs_me(repo)['Alert critical: NodeDiskFull']
+    assert item['id'] != decoy['id'] and repo.get_task(decoy['id'])['status'] != 'waiting_on_beau'
+
+
+def test_human_owned_wait_is_kept_while_its_episode_ends_and_peers_clear(env):
+    repo, prom, router = env
+    peer = alert({**DISK, 'alertname': 'Peer'})
+    prom.responses = [(200, body(alert(), peer)), (200, body()), (200, body(alert()))]
+    poll(router)
+    item, other = needs_me(repo)['Alert critical: NodeDiskFull'], needs_me(repo)['Alert critical: Peer']
+    item = repo.resolve_waiting('human:1', item['id'], item['revision'])
+    repo.update_task('human:1', item['id'], item['revision'], status='waiting_on_beau',
+                     waiting={'type': 'action', 'text': 'Owner action'})
+    assert poll(router) == 'complete'
+    kept = repo.get_task(item['id'])
+    assert kept['status'] == 'waiting_on_beau' and kept['waiting_on']['text'] == 'Owner action'
+    assert repo.get_task(other['id'])['status'] != 'waiting_on_beau'
+    assert repo.alert_bindings()[alert_key(DISK)]['state'] == 'cleared'
+    poll(router)  # next firing: the owner's wait is left exactly as it is
+    assert repo.get_task(item['id'])['waiting_on']['text'] == 'Owner action'
+
+
+@pytest.mark.parametrize('field', [{'activeAt': {}}, {'activeAt': 'yesterday'}, {'activeAt': '2026-12-05T10:00:00'},
+                                   {'keepFiringSince': 7}, {'value': 'NaN'}, {'value': '1e999'}, {'value': 1.0}])
+def test_malformed_optional_field_makes_the_read_unknown(env, field):
+    repo, prom, router = env
+    prom.responses = [(200, body(alert())), (200, body({**alert(state='pending'), **field}))]
+    poll(router)
+    assert poll(router) == 'unknown' and 'Alert critical: NodeDiskFull' in needs_me(repo)
+
+
+def test_wellformed_optional_fields_are_accepted():
+    row = {**alert(), 'activeAt': '2026-12-05T10:00:00.123456789Z', 'value': '1e+00', 'keepFiringSince': '2026-12-05T10:00:00+00:00'}
+    assert parse_alerts(body(row)) and parse_alerts(body({**row, 'activeAt': '2026-12-05T10:00:00Z'}))
+
+
+def test_content_range_partial_response_is_unknown(env):
+    repo, prom, router = env
+    prom.responses = [(200, body(alert()))]
+    poll(router)
+    router._transport = httpx.MockTransport(lambda request: httpx.Response(
+        200, stream=httpx.ByteStream(body()), headers={'content-range': 'items 0-0/2'}))
+    assert poll(router) == 'unknown' and 'Alert critical: NodeDiskFull' in needs_me(repo)
