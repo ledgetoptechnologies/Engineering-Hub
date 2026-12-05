@@ -1,6 +1,6 @@
 """Human-operated staging pairing helper. Never print credentials except to a
 configured private header-helper pipe via the explicit ``headers`` command.
-``headers`` renews a missing or expiring session from the approved installation.
+``headers`` renews a missing or expired session from the approved installation.
 """
 from __future__ import annotations
 
@@ -138,13 +138,18 @@ def _write(path, data):
 
 
 @contextmanager
-def _profile_lock(directory):
+def _profile_lock(directory, wait=0.0):
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     path = directory / '.pairing.lock'
-    try:
-        descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    except FileExistsError:
-        raise ClientError('profile_operation_in_progress') from None
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            break
+        except FileExistsError:
+            if time.monotonic() >= deadline:
+                raise ClientError('profile_operation_in_progress') from None
+            time.sleep(0.05)
     try:
         os.close(descriptor)
         yield
@@ -228,13 +233,23 @@ def main(argv=None):
     installation_path = directory / 'installation.private'
     if args.command == 'headers':
         session_path = directory / (args.session + '.session.private')
-        session = _read(session_path) if session_path.exists() else {}
-        if type(session.get('expires_at')) not in (float, int) or session['expires_at'] <= time.time() + 60:
-            # Renew from the approved installation; owner revocation still ends access.
-            with _profile_lock(directory):
-                profile = _read(installation_path)
-                origin = _transport_origin(profile, profile.get('private_vpn', False))
-                session = _exchange(origin, profile, session_path, 'auto-renew')
+
+        def current():
+            data = _read(session_path) if session_path.exists() else {}
+            # Renew only on actual expiry: the server clips sessions to the installation
+            # deadline, so an early-renew margin would mint a new session on every call.
+            fresh = type(data.get('expires_at')) in (float, int) and data['expires_at'] > time.time()
+            return data if fresh else None
+
+        session = current()
+        if session is None:
+            # Concurrent helper calls wait for one renewal and then reuse its result.
+            with _profile_lock(directory, wait=20.0):
+                session = current()
+                if session is None:
+                    profile = _read(installation_path)
+                    origin = _transport_origin(profile, profile.get('private_vpn', False))
+                    session = _exchange(origin, profile, session_path, 'auto-renew')
         token = session.get('token')
         if type(token) is not str or not re.fullmatch(r'ehs_[A-Za-z0-9_-]{43}', token):
             raise ClientError('invalid_private_profile')
